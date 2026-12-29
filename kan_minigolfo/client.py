@@ -173,7 +173,7 @@ def collect(jid):
                 return
             errors = 0
             time.sleep(7 if stage == "train" else 3)
-        except Exception as e:
+        except (httpx.HTTPError, OSError, ValueError) as e:
             errors += 1
             if errors in (1, 3) or errors % 6 == 0:
                 print("retry", type(e).__name__, str(e)[:230], flush=True)
@@ -188,8 +188,8 @@ def collect(jid):
                         "DELETED",
                     ):
                         return
-                except Exception:
-                    pass
+                except Exception as exc:  # noqa: BLE001 - optional Hub status during a transfer retry
+                    print("status unavailable", type(exc).__name__, flush=True)
             time.sleep(min(2 + errors, 5))
 
 

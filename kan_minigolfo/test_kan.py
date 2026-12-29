@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from pathlib import Path
 
 import torch
 from lm_eval.api.instance import Instance
@@ -49,6 +50,7 @@ class Checks(unittest.TestCase):
         self.assertTrue(net.blocks[0].coeff[0].abs().sum() > 0)
         expected = net(ids).logits.detach()
         torch.testing.assert_close(net(ids[:, :15]).logits, expected[:, :15])
+        Path("resultados/kan_minigolfo").mkdir(exist_ok=True, parents=True)
         with tempfile.TemporaryDirectory(dir="resultados/kan_minigolfo") as path:
             save(net, path)
             copy = AutoModelForCausalLM.from_pretrained(path, trust_remote_code=True)
