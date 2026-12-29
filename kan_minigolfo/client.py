@@ -108,6 +108,9 @@ def collect(jid):
             for retries in range(5):
                 try:
                     val = get("/block/" + sha + "/" + str(i))
+                    # An appended log may already include a newer step. Verify the indexed prefix.
+                    if name == "s101/log.jsonl":
+                        val = val[: size - i * block]
                     if len(val) != min(size - i * block, block):
                         raise ValueError("chunk size")
                     return val
@@ -120,7 +123,7 @@ def collect(jid):
             if size > 1e6:
                 print("downloading", name, size, flush=True)
             if size > block:
-                with concurrent.futures.ThreadPoolExecutor(4) as pool:
+                with concurrent.futures.ThreadPoolExecutor(20) as pool:
                     for part in (
                         pool.map(
                             chunk, range((size + block - 1) // block), buffersize=6
