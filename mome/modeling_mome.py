@@ -122,7 +122,7 @@ def _moe_exact_dispatch(x_flat, topk_idx, topk_w, w1, w2):
         xe = x_flat.index_select(0, tok_e)
         he = F.relu(F.linear(xe, w1[e].to(xe.dtype))).square()
         ye = F.linear(he, w2[e].to(xe.dtype)) * flat_w.index_select(0, sel).unsqueeze(-1)
-        out = out.index_add(0, tok_e, ye)
+        out = out.index_add(0, tok_e, ye.to(out.dtype))
     return out
 
 
@@ -149,10 +149,10 @@ def _moe_bmm_dispatch(x_flat, topk_idx, topk_w, w1, w2):
     packed = x_flat.new_zeros((e_cnt * cap, d)).index_copy(0, slot, x_flat.index_select(0, src_tok))
     packed = packed.view(e_cnt, cap, d)
     h = F.relu(torch.bmm(packed, w1.to(packed.dtype).mT)).square()
-    out_packed = torch.bmm(h, w2.to(packed.dtype).mT).view(e_cnt * cap, d)
+    out_packed = torch.bmm(h, w2.to(h.dtype).mT).view(e_cnt * cap, d)
     gathered = out_packed.index_select(0, slot)
     weighted = gathered * topk_w.reshape(-1).index_select(0, order).unsqueeze(-1).to(gathered.dtype)
-    return x_flat.new_zeros((n, d)).index_add(0, src_tok, weighted)
+    return weighted.new_zeros((n, d)).index_add(0, src_tok, weighted)
 
 
 class SparseMoEReLU2(nn.Module):
