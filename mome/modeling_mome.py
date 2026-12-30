@@ -219,6 +219,34 @@ class SparseMoEReLU2(nn.Module):
         return out + routed.view_as(h), aux
 
 
+@torch.compiler.disable
+def _compute_suffix_probs(ids, allow, positions, valid, log_dist, wl, suf_dist_slope, targets):
+    b, t = ids.shape
+    index = torch.arange(t, device=ids.device)
+    strict_allow = allow & (index[:, None] > index[None, :])
+    same_prev = valid & (positions > 0)
+    step_ok = same_prev[:, :, None] & same_prev[:, None, :]
+    m1 = (ids[:, :, None] == ids[:, None, :]) & strict_allow
+    m2 = m1 & step_ok & F.pad(m1[:, :-1, :-1], (1, 0, 1, 0), value=False)
+    m3 = m2 & step_ok & F.pad(m2[:, :-1, :-1], (1, 0, 1, 0), value=False)
+    m4 = m3 & step_ok & F.pad(m3[:, :-1, :-1], (1, 0, 1, 0), value=False)
+    has_match = m1.any(dim=-1, keepdim=True)
+    suf_scores = (
+        wl[..., 0:1] * m1.float()
+        + wl[..., 1:2] * m2.float()
+        + wl[..., 2:3] * m3.float()
+        + wl[..., 3:4] * m4.float()
+        - F.softplus(suf_dist_slope.float()) * log_dist
+    )
+    safe_mask = m1 | (~has_match & (index[:, None] == index[None, :]))
+    suf_attn = suf_scores.masked_fill(~safe_mask, -torch.inf).softmax(-1) * has_match.float()
+    next_ids = F.pad(ids[:, 1:], (0, 1), value=0)
+    if targets is None:
+        return has_match, suf_attn, next_ids
+    prob_suf = (suf_attn * (next_ids[:, None, :] == targets[..., None])).sum(-1, keepdim=True)
+    return has_match, prob_suf, None
+
+
 class CausalCopyPointerHead(nn.Module):
     def __init__(self, cfg):
         super().__init__()
@@ -293,33 +321,17 @@ class CausalCopyPointerHead(nn.Module):
             log_copy = prob.clamp_min(1e-38).log().masked_fill(prob == 0, -torch.inf)
             return torch.logaddexp(lm + F.logsigmoid(-gate), log_copy + F.logsigmoid(gate))
 
-        strict_allow = allow & (index[:, None] > index[None, :])
-        same_prev = valid & (positions > 0)
-        step_ok = same_prev[:, :, None] & same_prev[:, None, :]
-        m1 = (ids[:, :, None] == ids[:, None, :]) & strict_allow
-        m2 = m1 & step_ok & F.pad(m1[:, :-1, :-1], (1, 0, 1, 0), value=False)
-        m3 = m2 & step_ok & F.pad(m2[:, :-1, :-1], (1, 0, 1, 0), value=False)
-        m4 = m3 & step_ok & F.pad(m3[:, :-1, :-1], (1, 0, 1, 0), value=False)
-        has_match = m1.any(dim=-1, keepdim=True)
         wl = self.suf_len_proj(h).float()
-        suf_scores = (
-            wl[..., 0:1] * m1.float()
-            + wl[..., 1:2] * m2.float()
-            + wl[..., 2:3] * m3.float()
-            + wl[..., 3:4] * m4.float()
-            - F.softplus(self.suf_dist_slope) * log_dist
+        has_match, suf_out, next_ids = _compute_suffix_probs(
+            ids, allow, positions, valid, log_dist, wl, self.suf_dist_slope, targets
         )
-        safe_mask = m1 | (~has_match & (index[:, None] == index[None, :]))
-        suf_attn = suf_scores.masked_fill(~safe_mask, -torch.inf).softmax(-1) * has_match.float()
-        next_ids = F.pad(ids[:, 1:], (0, 1), value=0)
-
         if targets is None:
             prob_ptr = torch.zeros_like(lm).scatter_add_(-1, ids[:, None, :].expand_as(copy), copy)
-            prob_suf = torch.zeros_like(lm).scatter_add_(-1, next_ids[:, None, :].expand_as(suf_attn), suf_attn)
+            prob_suf = torch.zeros_like(lm).scatter_add_(-1, next_ids[:, None, :].expand_as(suf_out), suf_out)
         else:
             lm = lm.gather(-1, targets.unsqueeze(-1))
             prob_ptr = (copy * (ids[:, None, :] == targets[..., None])).sum(-1, keepdim=True)
-            prob_suf = (suf_attn * (next_ids[:, None, :] == targets[..., None])).sum(-1, keepdim=True)
+            prob_suf = suf_out
         log_ptr = prob_ptr.clamp_min(1e-38).log().masked_fill(prob_ptr == 0, -torch.inf)
         log_suf = prob_suf.clamp_min(1e-38).log().masked_fill(prob_suf == 0, -torch.inf)
         gate_logits = self.gate(h).float()
