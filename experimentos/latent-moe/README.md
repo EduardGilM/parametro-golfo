@@ -32,6 +32,16 @@ Todos los presets pasan la auditoría conservadora de `flops_audit.py` (`max(6ND
 
 ## Resultados medidos (`evals/bpb_heldout` v1.2, `max_length=1000`, `prefix_token_id=1`, FP32)
 
+### Comparativa de BPB ponderado por checkpoint
+
+| Checkpoint | Tokens | Baseline (`GPT-98M`, `2,93e17`) | `alberti-v3` (PR #159, `600M`, `2,94e17`) | `latentmoe_a4_mini` (`182M`, `1,46e17`) | `stable_latentmoe_a4_mini` (`185M`, `1,47e17`) |
+|---|---:|---:|---:|---:|---:|
+| `ck_010` | 50 M | `1,8543` | `1,2305` | `1,3227` | **`1,3219`** |
+| `ck_025` | 125 M | `1,4128` | `1,1016` | `1,2218` | **`1,2112`** |
+| `ck_050` | 250 M | `1,2650` | `1,0321` | `1,1917` | **`1,1029`** |
+| `ck_075` | 375 M | `1,1976` | `0,9992` | **`1,0497`** | `1,0633` |
+| **`ck_100`** | **500 M** | **`1,1688`** | **`0,9780`** | **`1,0285`** | **`1,0430`** |
+
 ### `latentmoe_a4_mini` (semilla 101 · 1× H100 NVL · 1,20 h · `115.285 tok/s` · `54,37 GiB` VRAM · `1,461e17` FLOPs)
 
 | Checkpoint | Tokens | ES (40 %) | CA (20 %) | GL (20 %) | EU (20 %) | **BPB ponderado** | Δ vs baseline (`1,1688`) |
@@ -41,6 +51,21 @@ Todos los presets pasan la auditoría conservadora de `flops_audit.py` (`max(6ND
 | `ck_050` | 250 M | `1,0589` | `1,2054` | `1,2660` | `1,3691` | **`1,1917`** | `−0,0733` |
 | `ck_075` | 375 M | `0,9557` | `1,0410` | `1,1018` | `1,1943` | **`1,0497`** | `−0,1479` |
 | **`ck_100`** | **500 M** | **`0,9385`** | **`1,0190`** | **`1,0799`** | **`1,1665`** | **`1,0285`** | **`−0,1403` (`−12,00 %`)** |
+
+### `stable_latentmoe_a4_mini` (semilla 101 · 1× H100 SXM 80GB · 1,17 h · `118.379 tok/s` · `54,97 GiB` VRAM · `1,466e17` FLOPs)
+
+| Checkpoint | Tokens | ES (40 %) | CA (20 %) | GL (20 %) | EU (20 %) | **BPB ponderado** | Δ vs baseline (`1,1688`) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `ck_010` | 50 M | `1,1916` | `1,3297` | `1,3888` | `1,5079` | **`1,3219`** | `−0,5324` |
+| `ck_025` | 125 M | `1,0871` | `1,2142` | `1,2720` | `1,3954` | **`1,2112`** | `−0,2016` |
+| `ck_050` | 250 M | `0,9988` | `1,0989` | `1,1594` | `1,2587` | **`1,1029`** | `−0,1621` |
+| `ck_075` | 375 M | `0,9668` | `1,0562` | `1,1161` | `1,2106` | **`1,0633`** | `−0,1343` |
+| **`ck_100`** | **500 M** | **`0,9507`** | **`1,0345`** | **`1,0956`** | **`1,1834`** | **`1,0430`** | **`−0,1258` (`−10,76 %`)** |
+
+### Hallazgo clave (LatentMoE vs Stable LatentMoE)
+- Antes del cooldown (`ck_010..ck_050`, LR constante `0,014`), **Stable LatentMoE** (pre-`W_up` RMSNorm + `SiTU-GLU` + *Quantile Balancing*) es drásticamente más estable y aventaja en **`−88,8 mBPB`** en `ck_050` (`1,1029` vs `1,1917`).
+- Durante el cooldown WSD `1-sqrt` (`60 % → 100 %`), **`latentmoe_a4_mini`** cae **`−163,2 mBPB`** (`1,1917 → 1,0285`) frente a **`−59,9 mBPB`** de `stable_latentmoe_a4_mini` (`1,1029 → 1,0430`), terminando `−14,5 mBPB` por delante gracias a: (1) mayor expresividad de `SplineKAN-7` con anchos completos `m=256 / shared=768` frente a `SiTU-GLU` (`m=176 / shared=512`), y (2) balanceo del router ponderado por idioma (`moe_weighted_balance=True`, donde `CA/GL/EU` pierden `+15,5..+16,9 mBPB` al desactivarlo).
+- Esto apunta a una siguiente iteración híbrida muy prometedora: **pre-`W_up` RMSNorm + `SplineKAN-7` acotada + *Quantile Balancing* ponderado por idioma**.
 
 ## Comandos
 
