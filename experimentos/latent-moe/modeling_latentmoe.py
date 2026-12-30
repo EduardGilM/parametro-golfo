@@ -8,6 +8,7 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 from transformers import PretrainedConfig, PreTrainedModel
 from transformers.modeling_outputs import CausalLMOutput
 
@@ -90,6 +91,13 @@ class LatentMoEConfig(PretrainedConfig):
         eos_token_id: int = 1,
         use_cache: bool = False,
         tie_word_embeddings: bool = False,
+        moe_act: str = "",
+        moe_ghost_mask: bool = False,
+        moe_qb_global: bool = False,
+        moe_qb_lang_lambda: float = 0.0,
+        moe_radial_gain: bool = False,
+        moe_subspaces: int = 1,
+        latent_attnres_unet: bool = False,
         **kwargs,
     ):
         super().__init__(
@@ -167,6 +175,40 @@ class LatentMoEConfig(PretrainedConfig):
         self.moe_aux_weight = moe_aux_weight
         self.moe_weighted_balance = moe_weighted_balance
         self.max_position_embeddings = max_position_embeddings
+        self.moe_act = moe_act
+        self.moe_ghost_mask = moe_ghost_mask
+        self.moe_qb_global = moe_qb_global
+        self.moe_qb_lang_lambda = moe_qb_lang_lambda
+        self.moe_radial_gain = moe_radial_gain
+        self.moe_subspaces = moe_subspaces
+        self.latent_attnres_unet = latent_attnres_unet
+        self.validate_routing()
+
+    def validate_routing(self):
+        s = self.moe_subspaces
+        if s < 1 or any(v % s for v in (self.hidden_size, self.moe_experts, self.moe_topk)):
+            raise ValueError("moe_subspaces must divide hidden size, expert count and top-k")
+        if s > 1 and not self.moe_latent_dim:
+            raise ValueError("Subspaces require latent projections")
+        if self.moe_radial_gain and not (self.moe_latent_dim and self.moe_latent_up_norm):
+            raise ValueError("Radial gain requires pre-up latent normalization")
+        if not 0 <= self.moe_qb_lang_lambda <= 1:
+            raise ValueError("moe_qb_lang_lambda must lie in [0, 1]")
+        if self.moe_act not in ("", "situglu", "bounded_spline7", "relu2", "splinekan", "splinekan5", "splinekan7"):
+            raise ValueError(f"Unknown routed activation {self.moe_act}")
+        if self.latent_attnres_unet and self.unet_skips and (
+            not self.moe_latent_dim or not set(range(self.num_hidden_layers // 2)).issubset(self.moe_layers)
+        ):
+            raise ValueError("AttnRes requires latent MoE in every encoder block")
+
+    def to_dict(self):
+        # Preserve the serialized legacy config when the extensions are off.
+        data = super().to_dict()
+        for key in ("moe_act", "moe_ghost_mask", "moe_qb_global", "moe_qb_lang_lambda",
+                    "moe_radial_gain", "moe_subspaces", "latent_attnres_unet"):
+            if data.get(key) == (1 if key == "moe_subspaces" else "" if key == "moe_act" else 0):
+                data.pop(key)
+        return data
 
 
 def rms_norm(x: torch.Tensor) -> torch.Tensor:
@@ -212,6 +254,15 @@ def apply_spline_kan(x: torch.Tensor, coeff: torch.Tensor) -> torch.Tensor:
         - e3 * (-z - 3.0).relu().square()
     )
     return out.to(x.dtype)
+
+
+def apply_bounded_spline7(x: torch.Tensor, theta: torch.Tensor) -> torch.Tensor:
+    z = x.float()
+    z = z / (1.0 + z.square().mean(-1, keepdim=True) * 0.25).sqrt()
+    t = 4.0 * (z * 0.25).tanh()
+    delta = 0.5 * theta.float().tanh()
+    coeff = torch.cat((delta[:1], 1.0 + delta[1:2], delta[2:]))
+    return (8.0 * (apply_spline_kan(t, coeff) / 8.0).tanh()).to(x.dtype)
 
 
 def _init_spline_param(h: int, act: str) -> nn.Parameter:
@@ -282,6 +333,25 @@ def _quantile_bias_target(scores_sig: torch.Tensor, alpha_i: torch.Tensor, k: in
     return b_hat - b_hat.mean()
 
 
+@torch.no_grad()
+def _bank_quantiles(scores, alpha, k, weights=None):
+    """Scores [N,S,E/S], thresholds [N,S]. Center each bank independently."""
+    n, banks, experts = scores.shape
+    if weights is None:
+        return torch.cat([
+            _quantile_bias_target(scores[:, i], alpha[:, i], k, experts) for i in range(banks)
+        ])
+    # Sort contiguous token rows, then find the first descending margin at
+    # which the cumulative language mass reaches the requested load.
+    margins = (scores - alpha.unsqueeze(-1)).reshape(n, -1).T.contiguous()
+    values, order = margins.sort(dim=-1, descending=True)
+    mass = weights[order].cumsum(-1)
+    target = weights.sum() * (k / experts)
+    idx = (mass < target).sum(-1, keepdim=True).clamp_max(n - 1)
+    bias = -values.gather(1, idx).view(banks, experts)
+    return (bias - bias.mean(-1, keepdim=True)).flatten()
+
+
 class DenseFFN(nn.Module):
     def __init__(self, d: int, h: int, act: str = "splinekan", beta1: float = 4.0, beta2: float = 25.0):
         super().__init__()
@@ -329,6 +399,40 @@ def _grouped_mm_available(x: torch.Tensor) -> bool:
     )
 
 
+def _expert_activation(x, act, spline, beta1, beta2):
+    if act == "situglu":
+        return apply_situ_glu(x, beta1, beta2)
+    if act == "bounded_spline7":
+        # Avoid retaining all nine FP32 spline bases per layer on GPU.
+        if x.is_cuda and torch.is_grad_enabled():
+            return checkpoint(apply_bounded_spline7, x, spline, use_reentrant=False)
+        return apply_bounded_spline7(x, spline)
+    if spline is not None:
+        return apply_spline_kan(x, spline)
+    return F.relu(x).square()
+
+
+@torch.compiler.disable
+def _moe_dispatch_bmm(sorted_x, load, expand, reduce, shared_spline=None,
+                      ffn_act="relu2", beta1=4.0, beta2=25.0):
+    """One padded GEMM pair. Keep the data-dependent allocation outside Dynamo."""
+    max_load = int(load.max())
+    if not max_load:
+        return sorted_x
+    e, d = load.numel(), sorted_x.size(-1)
+    # Row j of sorted_x goes to expert * max_load + local row.
+    rows = torch.arange(sorted_x.size(0), device=sorted_x.device)
+    starts = load.cumsum(0) - load
+    offsets = torch.arange(e, device=sorted_x.device) * max_load - starts
+    idx = rows + offsets.repeat_interleave(load, output_size=rows.numel())
+    buf = sorted_x.new_zeros(e * max_load, d).index_copy_(0, idx, sorted_x).view(e, max_load, d)
+    w_up = torch.stack([m.weight for m in expand]).to(buf.dtype)
+    w_dn = torch.stack([m.weight for m in reduce]).to(buf.dtype)
+    mid = torch.bmm(buf, w_up.transpose(-1, -2))
+    mid = _expert_activation(mid, ffn_act, shared_spline, beta1, beta2)
+    return torch.bmm(mid, w_dn.transpose(-1, -2)).reshape(-1, d).index_select(0, idx)
+
+
 def _moe_dispatch_fallback(
     sorted_x: torch.Tensor,
     load: torch.Tensor,
@@ -348,14 +452,8 @@ def _moe_dispatch_fallback(
             outs.append(t_c.new_empty((0, d)))
         else:
             h_mid = up_m(t_c)
-            if ffn_act == "situglu":
-                h_mid = apply_situ_glu(h_mid, beta1, beta2)
-            elif expert_splines is not None:
-                h_mid = apply_spline_kan(h_mid, expert_splines[ei])
-            elif shared_spline is not None:
-                h_mid = apply_spline_kan(h_mid, shared_spline)
-            else:
-                h_mid = F.relu(h_mid).square()
+            spline = expert_splines[ei] if expert_splines is not None else shared_spline
+            h_mid = _expert_activation(h_mid, ffn_act, spline, beta1, beta2)
             outs.append(dn_m(h_mid))
     return torch.cat(outs, dim=0)
 
@@ -399,6 +497,18 @@ class LatentMoEBlock(nn.Module):
         self.moe_aux_with_bias = c.moe_aux_with_bias
         self.moe_weighted_balance = c.moe_weighted_balance
         self.ffn_act = c.ffn_act
+        self.moe_act = c.moe_act or c.ffn_act
+        self.moe_subspaces = c.moe_subspaces
+        self.interleave = self.moe_subspaces > 1 and layer_idx % 2 == 1
+        self.moe_ghost_mask = c.moe_ghost_mask
+        self.moe_qb_global = c.moe_qb_global
+        self.moe_qb_lang_lambda = c.moe_qb_lang_lambda
+        self.moe_radial_gain = c.moe_radial_gain
+        self.return_key = c.unet_skips and c.latent_attnres_unet and layer_idx < c.num_hidden_layers // 2
+        self._qb_buf = []
+        self._qb_pending = []
+        self._force_exact_dispatch = False
+        self._track_health = False
         self.situglu_beta1 = c.situglu_beta1
         self.situglu_beta2 = c.situglu_beta2
 
@@ -413,24 +523,42 @@ class LatentMoEBlock(nn.Module):
                 exp_h = h_eff // live
                 sh_h = exp_h
             self.router = nn.Linear(d, c.moe_experts, bias=False)
+            self.register_buffer("_health_load", torch.zeros(c.moe_experts), persistent=False)
+            self.register_buffer("_health_ghosts", torch.zeros(()), persistent=False)
             if c.moe_bias_balance or c.moe_quantile_balance:
                 self.register_buffer("router_bias", torch.zeros(c.moe_experts))
             r = c.moe_latent_dim or d
             self.routed_dim = r
-            self.latent_down = nn.Linear(d, r, bias=False) if c.moe_latent_dim else None
-            self.latent_up = nn.Linear(r, d, bias=False) if c.moe_latent_dim else None
+            s = self.moe_subspaces
+            if s > 1:
+                self.latent_down = self.latent_up = None
+                self.latent_down_banks = nn.ModuleList(nn.Linear(d // s, r, bias=False) for _ in range(s))
+                self.latent_up_banks = nn.ModuleList(nn.Linear(r, d // s, bias=False) for _ in range(s))
+            else:
+                self.latent_down = nn.Linear(d, r, bias=False) if c.moe_latent_dim else None
+                self.latent_up = nn.Linear(r, d, bias=False) if c.moe_latent_dim else None
+            if self.moe_radial_gain:
+                self.rad_b = nn.Parameter(torch.zeros(s))
+                self.rad_t = nn.Parameter(torch.zeros(s))
+                self.register_buffer("rad_mu", torch.zeros(s))
+                self.register_buffer("rad_step", torch.zeros((), dtype=torch.long))
+                self.register_buffer("_rad_sum", torch.zeros(s), persistent=False)
+                self.register_buffer("_rad_count", torch.zeros(()), persistent=False)
             self.latent_norm = c.moe_latent_norm
             self.latent_up_norm = c.moe_latent_up_norm
-            exp_up_h = (2 * exp_h) if c.ffn_act == "situglu" else exp_h
+            exp_up_h = (2 * exp_h) if self.moe_act == "situglu" else exp_h
             self.expand = nn.ModuleList(nn.Linear(r, exp_up_h, bias=False) for _ in range(c.moe_experts))
             self.reduce = nn.ModuleList(nn.Linear(exp_h, r, bias=False) for _ in range(c.moe_experts))
-            if c.ffn_act in ("splinekan", "splinekan5", "splinekan7"):
+            self.moe_spline_theta = (
+                nn.Parameter(torch.zeros(9, exp_h)) if self.moe_act == "bounded_spline7" else None
+            )
+            if self.moe_act in ("splinekan", "splinekan5", "splinekan7"):
                 if c.moe_shared_spline:
                     self.expert_splines = None
-                    self.moe_spline_coeff = _init_spline_param(exp_h, c.ffn_act)
+                    self.moe_spline_coeff = _init_spline_param(exp_h, self.moe_act)
                 else:
                     self.expert_splines = nn.ParameterList(
-                        _init_spline_param(exp_h, c.ffn_act) for _ in range(c.moe_experts)
+                        _init_spline_param(exp_h, self.moe_act) for _ in range(c.moe_experts)
                     )
                     self.moe_spline_coeff = None
             else:
@@ -500,94 +628,134 @@ class LatentMoEBlock(nn.Module):
             a = a * (2.0 * gate.sigmoid()).unsqueeze(-1)
         return self.proj(a.reshape(b, t, self.attn_dim)), v0_out
 
-    def _route_moe(self, z: torch.Tensor, tok_bal_w: torch.Tensor | None = None):
+    def _dispatch(self, sorted_x, load, output_dtype):
+        spline = self.moe_spline_theta if self.moe_spline_theta is not None else self.moe_spline_coeff
+        args = (spline, self.moe_act, self.situglu_beta1, self.situglu_beta2)
+        if self.expert_splines is None and not self._force_exact_dispatch:
+            gmm = _grouped_mm_fn()
+            if gmm is not None and _grouped_mm_available(sorted_x):
+                offs = load.cumsum(0, dtype=torch.int32)
+                w_up = torch.stack([m.weight for m in self.expand]).bfloat16()
+                w_dn = torch.stack([m.weight for m in self.reduce]).bfloat16()
+                mid = gmm(sorted_x.bfloat16(), w_up.transpose(-1, -2), offs=offs)
+                mid = _expert_activation(mid, self.moe_act, spline, self.situglu_beta1, self.situglu_beta2)
+                return gmm(mid, w_dn.transpose(-1, -2), offs=offs).to(output_dtype)
+            if sorted_x.is_cuda:
+                return _moe_dispatch_bmm(sorted_x, load, self.expand, self.reduce, *args)
+        return _moe_dispatch_fallback(
+            sorted_x, load, self.routed_dim, self.expand, self.reduce, self.expert_splines, *args
+        )
+
+    @torch.no_grad()
+    def _global_target(self):
+        scores, alpha, weights = zip(*self._qb_buf)
+        weight = None
+        if any(w is not None for w in weights):
+            weight = torch.cat([w if w is not None else a.new_ones(a.size(0)) for w, a in zip(weights, alpha)])
+        return _bank_quantiles(torch.cat(scores), torch.cat(alpha), self.moe_topk // self.moe_subspaces, weight)
+
+    def _normalize_output(self, out):
+        if not self.moe_radial_gain:
+            return rms_norm(out) if self.latent_up_norm else out
+        log_rho = (out.float().square().mean(-1, keepdim=True) + 1e-6).sqrt().log()
+        if self.training:
+            self._rad_sum.add_(log_rho.detach().reshape(-1, self.moe_subspaces).sum(0))
+            self._rad_count.add_(out.size(0))
+        lam = 0.5 * self.rad_b.float().tanh()
+        tau = torch.exp2(self.rad_t.float().tanh())
+        gain = 1.0 + lam * ((log_rho.squeeze(-1) - self.rad_mu.float()) / tau).tanh()
+        return rms_norm(out) * gain.unsqueeze(-1).to(out.dtype)
+
+    def _route_moe(self, z: torch.Tensor, tok_bal_w: torch.Tensor | None = None, *, return_key=False):
         x = z.flatten(0, 1)
         n_tok = x.size(0)
-        # Eq. 2 of arXiv:2601.18089. Route in d and compress once per token.
-        scores = self.router(x).float()
+        s = self.moe_subspaces
+        k, experts = self.moe_topk // s, self.moe_experts // s
+        # Flatten (token, bank) in the same order for router and latent rows.
+        scores = self.router(x).float().view(n_tok * s, experts)
         routed = x
-        if self.latent_down is not None:
+        if s > 1:
+            if self.interleave:
+                routed = x.view(n_tok, self.d // s, s).transpose(1, 2).reshape_as(x)
+            routed = torch.stack([
+                proj(chunk) for proj, chunk in zip(self.latent_down_banks, routed.chunk(s, -1))
+            ], 1).flatten(0, 1)
+        elif self.latent_down is not None:
             routed = self.latent_down(x)
-            if self.latent_norm:
-                routed = rms_norm(routed)
-        k = self.moe_topk
+        if self.latent_norm and (s > 1 or self.latent_down is not None):
+            routed = rms_norm(routed)
+
+        if self.moe_quantile_balance or self.moe_bias_balance:
+            biased = scores.sigmoid() if self.moe_quantile_balance else scores
+            sel_scores = (biased.view(n_tok, -1) + self.router_bias).view_as(scores)
+        else:
+            sel_scores = scores
         if self.moe_quantile_balance:
-            # Kimi K3 Quantile Balancing: sigmoid scores s_i in (0, 1), select top-(k+1) of s_i + b
-            s_sig = scores.sigmoid()
-            sel_scores = s_sig + self.router_bias
-            kp1 = min(self.moe_experts, k + 1)
-            top_vals_p1, top_idx_p1 = sel_scores.topk(kp1, dim=-1)
-            top_idx = top_idx_p1[:, :k]
+            s_sig = biased
+            kp1 = min(experts, k + 1)
+            if self.moe_ghost_mask:
+                eligible = s_sig >= 1e-6
+                enough = eligible.sum(-1, keepdim=True) >= kp1
+                sel_scores = sel_scores.masked_fill(enough & ~eligible, -torch.inf)
+            vals, idx = sel_scores.topk(kp1, dim=-1)
+            top_idx = idx[:, :k]
             raw_sig = s_sig.gather(-1, top_idx)
-            top_w = (raw_sig / raw_sig.sum(dim=-1, keepdim=True).clamp_min(1e-6)).to(x.dtype)
-            flat_idx = top_idx.reshape(-1)
-            flat_w = top_w.reshape(-1)
             if self.training and kp1 > k:
-                alpha_i = top_vals_p1[:, k].detach()
-                qb = _quantile_bias_target(s_sig.detach(), alpha_i, k, self.moe_experts)
-                self._last_qbias = qb if self._last_qbias is None else (self._last_qbias + qb)
-                self._last_qcount += 1
+                sig = s_sig.detach().view(n_tok, s, experts)
+                alpha = vals[:, k].detach().view(n_tok, s)
+                weights = None
+                if self.moe_qb_lang_lambda and tok_bal_w is not None:
+                    lam = self.moe_qb_lang_lambda
+                    weights = (1.0 - lam) + lam * tok_bal_w.detach().float().reshape(-1)
+                if self.moe_qb_global:
+                    # The trainer drains this list after every compiled call.
+                    # Dynamo can then reuse its empty-list guard across micros.
+                    target = self._qb_pending if torch.compiler.is_compiling() else self._qb_buf
+                    target.append((sig, alpha, weights))
+                else:
+                    qb = _bank_quantiles(sig, alpha, k, weights)
+                    self._last_qbias = qb if self._last_qbias is None else self._last_qbias + qb
+                    self._last_qcount += 1
         else:
-            sel_scores = scores + self.router_bias if self.moe_bias_balance else scores
-            if k == 1:
-                _, idx = sel_scores.max(-1)
-                raw_val = scores.gather(-1, idx[:, None]).squeeze(-1)
-                flat_idx = idx
-                flat_w = (2.0 * raw_val.sigmoid()).to(x.dtype)
-            else:
-                _, top_idx = sel_scores.topk(k, dim=-1)
-                raw_top = scores.gather(-1, top_idx)
-                # Sigmoid normalized top-k gating (DeepSeek-V3 / GLM-4-MoE style)
-                raw_sig = raw_top.sigmoid()
-                top_w = (raw_sig / raw_sig.sum(dim=-1, keepdim=True).clamp_min(1e-6)).to(x.dtype)
-                flat_idx = top_idx.reshape(-1)
-                flat_w = top_w.reshape(-1)
-
-        load = torch.bincount(flat_idx, minlength=self.moe_experts)
+            top_idx = sel_scores.max(-1, keepdim=True).indices if k == 1 else sel_scores.topk(k).indices
+            raw_sig = scores.gather(-1, top_idx).sigmoid()
+        if k == 1 and not self.moe_quantile_balance:
+            top_w = 2.0 * raw_sig
+        else:
+            top_w = raw_sig / raw_sig.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+        flat_w = top_w.to(x.dtype).reshape(-1)
+        if s > 1:
+            offsets = torch.arange(s, device=x.device) * experts
+            top_idx = top_idx.view(n_tok, s, k) + offsets[:, None]
+        flat_idx = top_idx.reshape(-1)
+        # Fixed-size histogram avoids a data-dependent bincount shape in Dynamo.
+        load = flat_idx.new_zeros(self.moe_experts).scatter_add_(0, flat_idx, torch.ones_like(flat_idx))
+        if self.training and self._track_health:
+            self._health_load.add_(load)
+            self._health_ghosts.add_((raw_sig.detach() < 1e-6).sum())
         order = flat_idx.argsort()
-        sorted_x = routed[order // k]
-
-        gmm = _grouped_mm_fn()
-        if gmm is not None and self.expert_splines is None and _grouped_mm_available(sorted_x):
-            # Column-major expert weights, cumulative int32 row offsets.
-            offs = load.cumsum(0, dtype=torch.int32)
-            sx = sorted_x.bfloat16()
-            w_up = torch.stack([m.weight for m in self.expand], dim=0).bfloat16()  # [E, H or 2H, D]
-            w_dn = torch.stack([m.weight for m in self.reduce], dim=0).bfloat16()  # [E, D, H]
-            h_mid = gmm(sx, w_up.transpose(-1, -2), offs=offs)
-            if self.ffn_act == "situglu":
-                h_mid = apply_situ_glu(h_mid, self.situglu_beta1, self.situglu_beta2).bfloat16()
-            elif self.moe_spline_coeff is not None:
-                h_mid = apply_spline_kan(h_mid, self.moe_spline_coeff).bfloat16()
-            else:
-                h_mid = F.relu(h_mid).square().bfloat16()
-            sorted_y = gmm(h_mid, w_dn.transpose(-1, -2), offs=offs).to(x.dtype)
-        else:
-            sorted_y = _moe_dispatch_fallback(
-                sorted_x,
-                load,
-                self.routed_dim,
-                self.expand,
-                self.reduce,
-                self.expert_splines,
-                self.moe_spline_coeff,
-                self.ffn_act,
-                self.situglu_beta1,
-                self.situglu_beta2,
-            )
-
+        sorted_y = self._dispatch(routed[order // k], load, x.dtype)
         unsorted = torch.empty_like(sorted_y).index_copy_(0, order, sorted_y)
         weighted = unsorted * flat_w[:, None]
-        out = weighted.view(n_tok, k, self.routed_dim).sum(dim=1) if k > 1 else weighted
-        if self.latent_up is not None:
-            if self.latent_up_norm:
-                out = rms_norm(out)
+        out = weighted.view(n_tok * s, k, self.routed_dim).sum(1) if k > 1 else weighted
+        if s > 1:
+            out = out.view(n_tok, s, self.routed_dim)
+        if self.latent_up is not None or s > 1:
+            out = self._normalize_output(out)
+        if return_key:
+            key = rms_norm(out.mean(1) if s > 1 else out).view(*z.shape[:2], self.routed_dim)
+        if s > 1:
+            out = torch.cat([proj(out[:, i]) for i, proj in enumerate(self.latent_up_banks)], -1)
+            if self.interleave:
+                out = out.view(n_tok, s, self.d // s).transpose(1, 2).reshape_as(x)
+        elif self.latent_up is not None:
             out = self.latent_up(out)
 
+        scores = scores.view(n_tok, -1)
         use_wbal = self.moe_weighted_balance and self.training and tok_bal_w is not None
         if use_wbal:
             w_tok = tok_bal_w.float()
-            w_flat = w_tok.repeat_interleave(k) if k > 1 else w_tok
+            w_flat = w_tok.repeat_interleave(self.moe_topk) if self.moe_topk > 1 else w_tok
             bal_load = torch.bincount(flat_idx, weights=w_flat, minlength=self.moe_experts).float()
         else:
             bal_load = load.float()
@@ -606,6 +774,8 @@ class LatentMoEBlock(nn.Module):
                 ).sum()
         else:
             balance = x.new_zeros((), dtype=torch.float32)
+        if return_key:
+            return out.view_as(z), balance, key
         return out.view_as(z), balance
 
     def forward(
@@ -637,6 +807,9 @@ class LatentMoEBlock(nn.Module):
                 out = out * (2.0 * torch.sigmoid(self.shared_gate(zn)))
         else:
             out = 0.0
+        if self.return_key:
+            extra, bal, key = self._route_moe(zn, tok_bal_w, return_key=True)
+            return x + out + extra, v0_out, bal, key
         extra, bal = self._route_moe(zn, tok_bal_w=tok_bal_w)
         return x + out + extra, v0_out, bal
 
@@ -681,6 +854,7 @@ class LatentMoEForCausalLM(PreTrainedModel):
 
     def __init__(self, config: LatentMoEConfig):
         super().__init__(config)
+        config.validate_routing()
         c, d = config, config.hidden_size
         self.tokens = nn.Embedding(c.vocab_size, d)
         self.lag = nn.Parameter(torch.zeros(d))
@@ -728,7 +902,11 @@ class LatentMoEForCausalLM(PreTrainedModel):
             self.suf56_log_w = None
             self.suf_discount_raw = None
 
+        self.attnres_q = None
         if c.unet_skips:
+            if c.latent_attnres_unet:
+                half = c.num_hidden_layers // 2
+                self.attnres_q = nn.Parameter(torch.zeros(half, half, c.moe_latent_dim))
             if c.unet_per_channel:
                 self.unet_scales = nn.Parameter(torch.zeros(c.num_hidden_layers // 2, d))
             else:
@@ -907,17 +1085,23 @@ class LatentMoEForCausalLM(PreTrainedModel):
                 nn.init.normal_(layer.shared_ffn.down.weight, 0.0, res_std)
             if layer.shared_gate is not None:
                 nn.init.zeros_(layer.shared_gate.weight)
-            if layer.is_moe and layer.latent_down is not None:
+            if layer.is_moe and (layer.latent_down is not None or layer.moe_subspaces > 1):
                 r = layer.routed_dim
-                nn.init.normal_(layer.latent_down.weight, std=c.hidden_size ** -0.5)
+                s = layer.moe_subspaces
+                downs = layer.latent_down_banks if s > 1 else [layer.latent_down]
+                ups = layer.latent_up_banks if s > 1 else [layer.latent_up]
+                for down in downs:
+                    nn.init.normal_(down.weight, std=(c.hidden_size // s) ** -0.5)
                 if layer.latent_up_norm:
                     # Input to latent_up is RMS-normalized (unit RMS), so match res_std scale directly
-                    nn.init.normal_(layer.latent_up.weight, std=res_std * (2.0 / math.sqrt(r)))
+                    for up in ups:
+                        nn.init.normal_(up.weight, std=res_std * (2.0 / math.sqrt(r)))
                     for expand, reduce in zip(layer.expand, layer.reduce):
                         nn.init.normal_(expand.weight, std=r ** -0.5)
                         nn.init.normal_(reduce.weight, std=reduce.in_features ** -0.5)
                 else:
-                    nn.init.normal_(layer.latent_up.weight, std=res_std)
+                    for up in ups:
+                        nn.init.normal_(up.weight, std=res_std)
                     # ReLU² starts with E[h²] = 1.5 * Var(preactivation)².
                     # Match the initial routed residual RMS of an iso-width standard MoE
                     # (K_std = K / (d/r), same m) while keeping Eq. 2 strictly linear.
@@ -930,12 +1114,31 @@ class LatentMoEForCausalLM(PreTrainedModel):
                 for m in layer.reduce:
                     nn.init.normal_(m.weight, 0.0, res_std)
 
+    def collect_quantiles(self):
+        for layer in self.layers:
+            if layer._qb_pending:
+                layer._qb_buf.extend(layer._qb_pending)
+                layer._qb_pending.clear()
+
     @torch.no_grad()
     def update_router_biases(self, gamma: float = 0.001):
+        self.collect_quantiles()
         for layer in self.layers:
             if not layer.is_moe:
                 continue
+            if layer.moe_radial_gain and self.training:
+                count = layer._rad_count
+                mean = layer._rad_sum / count.clamp_min(1)
+                layer.rad_mu.lerp_(mean, (count > 0).to(mean.dtype) * 0.02)
+                layer.rad_step.add_((count > 0).long())
+                layer._rad_sum.zero_()
+                count.zero_()
             if layer.moe_quantile_balance:
+                if layer._qb_buf:
+                    if gamma > 0:
+                        target = layer._global_target()
+                        layer.router_bias.lerp_(target.to(layer.router_bias.dtype), min(1.0, 40.0 * gamma))
+                    layer._qb_buf.clear()
                 if gamma > 0.0 and layer._last_qbias is not None and layer._last_qcount > 0:
                     target = layer._last_qbias / float(layer._last_qcount)
                     eta = min(1.0, 40.0 * gamma)
@@ -1140,13 +1343,21 @@ class LatentMoEForCausalLM(PreTrainedModel):
                 v4_feats = torch.stack(feats_seq, dim=-1)  # [B, T, 6 or 14]
         return weights_list, has_match_list, v4_feats
 
+    def _attnres_skip(self, keys, values, j, mirror):
+        # Both contractions are token-local. Preserve FP32 logits under AMP.
+        with torch.autocast(keys.device.type, enabled=False):
+            logits = torch.einsum("btsr,sr->bts", keys.float(), self.attnres_q[j].float())
+            logits[..., mirror] += math.log(495.0 if j == 0 else 45.0)
+            p = logits.softmax(-1)
+            return torch.einsum("bts,btsd->btd", p.to(values.dtype), values)
+
     def distributions(self, ids: torch.Tensor, aux: bool = False, router_row_weights: torch.Tensor | None = None):
         c = self.config
         b, t = ids.shape
         eos = c.eos_token_id
         tok_bal_w = (
             router_row_weights.float().unsqueeze(1).expand(b, t).reshape(-1)
-            if (router_row_weights is not None and self.training and c.moe_weighted_balance)
+            if (router_row_weights is not None and self.training and (c.moe_weighted_balance or c.moe_qb_lang_lambda > 0))
             else None
         )
 
@@ -1235,6 +1446,7 @@ class LatentMoEForCausalLM(PreTrainedModel):
         n_moe = 0
         half_l = c.num_hidden_layers // 2
         enc_skips: list[torch.Tensor] = []
+        enc_keys: list[torch.Tensor] = []
         x_mid: torch.Tensor | None = None
 
         for idx_l, layer in enumerate(self.layers):
@@ -1252,10 +1464,21 @@ class LatentMoEForCausalLM(PreTrainedModel):
                     x_mid = rms_norm(h)
             if c.unet_skips and idx_l >= c.num_hidden_layers - half_l:
                 skip_idx = c.num_hidden_layers - 1 - idx_l
-                h = h + self.unet_scales[skip_idx].to(h.dtype) * enc_skips[skip_idx]
-            h, v0, bl = layer(h, start, cos, sin, v0, attn_mask, doc, tok_bal_w=tok_bal_w)
+                if self.attnres_q is None:
+                    skip = enc_skips[skip_idx]
+                else:
+                    j = half_l - 1 - skip_idx
+                    if j == 0:
+                        keys = torch.stack(enc_keys, dim=2)
+                        values = torch.stack(enc_skips, dim=2)
+                    skip = self._attnres_skip(keys, values, j, skip_idx)
+                h = h + self.unet_scales[skip_idx].to(h.dtype) * skip
+            result = layer(h, start, cos, sin, v0, attn_mask, doc, tok_bal_w=tok_bal_w)
+            h, v0, bl = result[:3]
             if c.unet_skips and idx_l < half_l:
                 enc_skips.append(h)
+                if self.attnres_q is not None:
+                    enc_keys.append(result[3])
             if layer.is_moe:
                 balance = balance + bl
                 n_moe += 1
@@ -1468,15 +1691,26 @@ PRESETS = {
     # Kimi K3 Stable LatentMoE (iso-size/iso-FLOP twin of latentmoe_a4_mini):
     # Pre-W_up RMSNorm + SiTU-GLU (beta1=4, beta2=25; 3x176 ≈ 2x256, shared 3x512 == 2x768) + Quantile Balancing (aux-loss-free)
     "stable_latentmoe_a4_mini": (128, 128, 12, 176, 512, 512, 12, 512, 4, 65536, 64, 32),
+    "stable_v2_fixed":   (128, 128, 12, 176, 512, 512, 12, 512, 4, 65536, 64, 32),
+    "latentmoe_pp_e4":   (128, 128, 12, 264, 512, 512, 12, 512, 4, 65536, 64, 32),
+    "latentmoe_pp_e1":   (128, 128, 12, 176, 512, 512, 12, 512, 4, 65536, 64, 32),
+    "latentmoe_pp_e1e4": (128, 128, 12, 264, 512, 512, 12, 512, 4, 65536, 64, 32),
 }
 
 
-def make_preset_config(name: str, *, moe_latent_norm: bool = False) -> LatentMoEConfig:
+def is_v2_preset(name: str) -> bool:
+    return name.startswith(("stable_v2", "latentmoe_pp_"))
+
+
+def make_preset_config(name: str, *, moe_latent_norm: bool | None = None) -> LatentMoEConfig:
     (
         latent, experts, topk, width, shared,
         hidden, layers, attn_dim, kv_heads, lex_buckets, lex_dim, ple_rank,
     ) = PRESETS[name]
-    is_stable = name.startswith("stable_")
+    v2 = is_v2_preset(name)
+    is_stable = v2 or name.startswith("stable_")
+    e4 = v2 and name.endswith("e4")
+    e1 = v2 and "_e1" in name
     return LatentMoEConfig(
         hidden_size=hidden,
         num_hidden_layers=layers,
@@ -1508,7 +1742,14 @@ def make_preset_config(name: str, *, moe_latent_norm: bool = False) -> LatentMoE
         suffix_recency_decay=0.5,
         moe_layers=tuple(range(layers)),
         moe_latent_dim=latent,
-        moe_latent_norm=moe_latent_norm,
+        moe_latent_norm=v2 if moe_latent_norm is None else moe_latent_norm,
+        moe_act="bounded_spline7" if e4 else "",
+        moe_subspaces=2 if e1 else 1,
+        moe_ghost_mask=v2,
+        moe_radial_gain=v2,
+        moe_qb_global=v2,
+        moe_qb_lang_lambda=0.5 if e4 else 0.0,
+        latent_attnres_unet=e1 and e4,
         moe_latent_up_norm=is_stable,
         moe_quantile_balance=is_stable,
         moe_experts=experts,
@@ -1517,7 +1758,7 @@ def make_preset_config(name: str, *, moe_latent_norm: bool = False) -> LatentMoE
         moe_shared_gate=True,
         moe_shared_dim=shared,
         moe_expert_dim=width,
-        moe_shared_spline=not is_stable,
+        moe_shared_spline=e4 or not is_stable,
         moe_bias_balance=not is_stable,
         moe_aux_with_bias=not is_stable,
         moe_aux_weight=(0.0 if is_stable else 0.005),

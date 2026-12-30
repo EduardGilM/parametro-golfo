@@ -23,6 +23,9 @@ def count_model_params(net: LatentMoEForCausalLM) -> dict[str, int]:
     for layer in net.layers:
         if layer.is_moe:
             n_inact_exp = layer.moe_experts - layer.moe_topk
+            # Each selected expert uses one expand (2m rows for SiTU) and
+            # one reduce. Shared theta, bank projections, radial parameters
+            # and AttnRes queries stay active for every token.
             exp_w = layer.expand[0].weight.numel() + layer.reduce[0].weight.numel()
             if layer.expert_splines is not None:
                 exp_w += layer.expert_splines[0].numel()
@@ -64,6 +67,11 @@ def audit_flops(
         raise ValueError("Run the FLOPs audit before accumulating gradients")
     was_training = net.training
     net.eval()
+    # Count logical assignments even on pre-Hopper CUDA. Padding depends on
+    # actual loads and cannot be extrapolated from a synthetic single row.
+    dispatch_modes = [layer._force_exact_dispatch for layer in net.layers]
+    for layer in net.layers:
+        layer._force_exact_dispatch = True
     try:
         ids = torch.arange(seq_len + 1, device=device)[None] % (c.vocab_size - 2) + 2
         with torch.enable_grad(), torch.autocast(torch.device(device).type, enabled=False), sdpa_kernel(SDPBackend.MATH):
@@ -73,6 +81,8 @@ def audit_flops(
     finally:
         net.zero_grad(set_to_none=True)
         net.train(was_training)
+        for layer, mode in zip(net.layers, dispatch_modes):
+            layer._force_exact_dispatch = mode
 
     row_flops_math = int(fc.get_total_flops())
     # QK and AV each cost 2*d per entry, times three for fwd+bwd.

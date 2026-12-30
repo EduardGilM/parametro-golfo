@@ -34,9 +34,10 @@ def _split_matrix_and_adam_params(
     wd_pairs: float,
     wd_head: float,
     separate_sparse_pairs: bool = False,
+    router_no_slow_mom: bool = False,
 ):
     matrix_params: list[tuple[str, torch.nn.Parameter]] = []
-    adam_buckets: dict[tuple[float, float, bool], list[torch.nn.Parameter]] = {}
+    adam_buckets: dict[tuple[float, float, bool, bool], list[torch.nn.Parameter]] = {}
 
     for name, p in model.named_parameters():
         if not p.requires_grad:
@@ -47,14 +48,17 @@ def _split_matrix_and_adam_params(
             or ".canon_" in name
             or ".spline_coeff" in name
             or ".moe_spline_coeff" in name
+            or name.endswith("moe_spline_theta")
             or ".expert_splines." in name
-            or (min(p.shape) < 32 and not name.endswith(("latent_down.weight", "latent_up.weight")))
+            or (min(p.shape) < 32 and not name.endswith(("latent_down.weight", "latent_up.weight"))
+                and ".latent_down_banks." not in name and ".latent_up_banks." not in name)
         )
         if p.ndim == 2 and not is_small_or_aux and name.startswith("layers."):
             matrix_params.append((name, p))
         else:
             is_sparse_pair = name in ("pairs_a.weight", "pairs_b.weight") or name.startswith("lex_v4_embs.")
-            if p.ndim != 2 or ".canon_" in name or ".spline_coeff" in name or ".expert_splines." in name:
+            if (p.ndim != 2 or ".canon_" in name or ".spline_coeff" in name
+                    or ".expert_splines." in name or name.endswith("moe_spline_theta")):
                 lr, wd = lr_scalar, 0.0
             elif name == "tokens.weight":
                 lr, wd = lr_tokens, wd_tokens
@@ -80,23 +84,20 @@ def _split_matrix_and_adam_params(
                 # head.weight, head_down.weight, pointer.weight, pointer_mid.weight, lex_v4_proj, lex_ple_down/ups
                 lr, wd = lr_head, wd_head
             sp_flag = bool(separate_sparse_pairs and is_sparse_pair)
-            adam_buckets.setdefault((lr, wd, sp_flag), []).append(p)
+            fast_only = name.endswith("moe_spline_theta") or (router_no_slow_mom and name.endswith((
+                "router.weight", "shared_gate.weight", "suf_v4_gate.weight", "rad_b", "rad_t", "attnres_q",
+            )))
+            adam_buckets.setdefault((lr, wd, sp_flag, fast_only), []).append(p)
 
+    dense_groups, sparse_groups = [], []
+    for (lr, wd, sparse, fast_only), params in adam_buckets.items():
+        group = dict(params=params, lr=lr, peak=lr, weight_decay=wd)
+        if fast_only:
+            group["no_slow_mom"] = True
+        (sparse_groups if sparse else dense_groups).append(group)
     if separate_sparse_pairs:
-        dense_groups = [
-            dict(params=g, lr=lr, peak=lr, weight_decay=wd)
-            for (lr, wd, sp), g in adam_buckets.items()
-            if not sp
-        ]
-        sparse_groups = [
-            dict(params=g, lr=lr, peak=lr, weight_decay=wd)
-            for (lr, wd, sp), g in adam_buckets.items()
-            if sp
-        ]
         return matrix_params, dense_groups, sparse_groups
-
-    adam_groups = [dict(params=g, lr=lr, peak=lr, weight_decay=wd) for (lr, wd, _), g in adam_buckets.items()]
-    return matrix_params, adam_groups
+    return matrix_params, dense_groups
 
 
 class AdEMAMixOptim:
@@ -115,6 +116,7 @@ class AdEMAMixOptim:
         alpha: float = 5.0,
         eps: float = 1e-8,
         t_alpha_beta3_frac: float = 0.20,
+        ademamix_slow_v: bool = False,
     ):
         self.param_groups = [dict(g) for g in param_groups]
         self.beta1 = beta1
@@ -123,15 +125,24 @@ class AdEMAMixOptim:
         self.alpha = alpha
         self.eps = eps
         self.t_frac = t_alpha_beta3_frac
+        self.ademamix_slow_v = ademamix_slow_v
         self.step_count = 0
         self.state: dict[int, dict[str, torch.Tensor]] = {}
         self._params_flat: list[torch.nn.Parameter] = [p for g in self.param_groups for p in g["params"]]
-        for idx, p in enumerate(self._params_flat):
-            self.state[idx] = {
-                "m1": torch.zeros_like(p, dtype=torch.float32),
-                "m2": torch.zeros_like(p, dtype=torch.float32),
-                "v": torch.zeros_like(p, dtype=torch.float32),
-            }
+        for group in self.param_groups:
+            keys = ["m1", "v"]
+            if not group.get("no_slow_mom"):
+                keys.append("m2")
+                if ademamix_slow_v and alpha > 0:
+                    keys.append("exp_avg_sq_slow")
+            for p in group["params"]:
+                self.state[len(self.state)] = {k: torch.zeros_like(p, dtype=torch.float32) for k in keys}
+
+    def incremental_flops(self) -> int:
+        # PR #159 reserves 8 per mixed parameter above AdamW. Slow v adds
+        # 4 for its EMA, bias correction, max, sqrt, epsilon and a division.
+        cost = 8 + (9 if self.ademamix_slow_v and self.alpha > 0 else 0)
+        return cost * sum(p.numel() for g in self.param_groups if not g.get("no_slow_mom") for p in g["params"])
 
     def num_params(self) -> int:
         return sum(p.numel() for p in self._params_flat)
@@ -158,7 +169,7 @@ class AdEMAMixOptim:
         t = self.step_count
         t_warm = max(1, int(round(total_steps * self.t_frac)))
         r = min(1.0, t / float(t_warm))
-        alpha_t = self.alpha * r
+        alpha = self.alpha * r
         if r >= 1.0:
             beta3_t = self.beta3
         elif r <= 0.0:
@@ -173,6 +184,7 @@ class AdEMAMixOptim:
 
         idx = 0
         for g in self.param_groups:
+            alpha_t = 0.0 if g.get("no_slow_mom") else alpha
             lr = float(g["lr"])
             wd = float(g["weight_decay"])
             for p in g["params"]:
@@ -181,12 +193,22 @@ class AdEMAMixOptim:
                 if p.grad is None:
                     continue
                 grad = p.grad.float()
-                m1, m2, v = st["m1"], st["m2"], st["v"]
+                m1, v = st["m1"], st["v"]
                 m1.mul_(self.beta1).add_(grad, alpha=1.0 - self.beta1)
-                m2.mul_(beta3_t).add_(grad, alpha=1.0 - beta3_t)
                 v.mul_(self.beta2).addcmul_(grad, grad, value=1.0 - self.beta2)
-                denom = (v / bc2).sqrt_().add_(self.eps)
-                upd = (m1 / bc1 + alpha_t * m2) / denom
+                v_hat = v / bc2
+                if g.get("no_slow_mom"):
+                    upd = (m1 / bc1) / v_hat.sqrt_().add_(self.eps)
+                else:
+                    m2 = st["m2"]
+                    m2.mul_(beta3_t).add_(grad, alpha=1.0 - beta3_t)
+                    if self.ademamix_slow_v and alpha_t > 0:
+                        vs = st["exp_avg_sq_slow"]
+                        vs.mul_(beta3_t).addcmul_(grad, grad, value=1.0 - beta3_t)
+                        slow_denom = torch.maximum(v_hat, vs / (1.0 - beta3_t ** t)).sqrt_().add_(self.eps)
+                        upd = (m1 / bc1) / v_hat.sqrt_().add_(self.eps) + alpha_t * m2 / slow_denom
+                    else:
+                        upd = (m1 / bc1 + alpha_t * m2) / v_hat.sqrt_().add_(self.eps)
                 if wd > 0.0:
                     p.mul_(1.0 - lr * wd)
                 p.add_(upd.to(p.dtype), alpha=-lr)
@@ -222,6 +244,8 @@ class NorMuonV4Optim:
         use_ademamix: bool = False,
         ademamix_alpha: float = 5.0,
         ademamix_beta3: float = 0.999,
+        router_no_slow_mom: bool = False,
+        ademamix_slow_v: bool = False,
     ):
         self.lr_matrix = lr_matrix
         self.wd_matrix = wd_matrix
@@ -235,6 +259,8 @@ class NorMuonV4Optim:
         self.floor = floor
         self.cautious_wd = cautious_wd
         self.use_ademamix = use_ademamix
+        self.router_no_slow_mom = router_no_slow_mom
+        self.ademamix_slow_v = ademamix_slow_v
 
         cfg = model.config
         self.d_model = cfg.hidden_size
@@ -254,6 +280,7 @@ class NorMuonV4Optim:
                 wd_pairs,
                 wd_head,
                 separate_sparse_pairs=True,
+                router_no_slow_mom=router_no_slow_mom,
             )
             self.ademamix = AdEMAMixOptim(
                 dense_groups,
@@ -261,6 +288,7 @@ class NorMuonV4Optim:
                 beta2=beta2,
                 beta3=ademamix_beta3,
                 alpha=ademamix_alpha,
+                ademamix_slow_v=ademamix_slow_v,
             )
             self.adam = (
                 torch.optim.AdamW(sparse_groups, betas=(0.9, beta2), fused=is_cuda)
@@ -283,9 +311,9 @@ class NorMuonV4Optim:
             elif name.endswith("qkv.weight"):
                 role = "qkv"
             # Shared latent projections use dense NS iterations and trust caps.
-            elif name.endswith("latent_down.weight"):
+            elif name.endswith("latent_down.weight") or ".latent_down_banks." in name:
                 role = "latent_down"
-            elif name.endswith("latent_up.weight"):
+            elif name.endswith("latent_up.weight") or ".latent_up_banks." in name:
                 role = "latent_up"
             elif ".up.weight" in name:
                 role = "up"
@@ -318,7 +346,7 @@ class NorMuonV4Optim:
             else:
                 per_step += len(g) * ns_cost(m, n, iters)
         if self.ademamix is not None:
-            per_step += 8 * self.ademamix.num_params()
+            per_step += self.ademamix.incremental_flops()
         return per_step * steps
 
     def _ortho(self, mat: torch.Tensor, iters: int | None = None) -> torch.Tensor:

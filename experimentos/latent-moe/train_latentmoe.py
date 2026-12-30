@@ -25,7 +25,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from flops_audit import MINIGOLFO_CAP, audit_flops
-from modeling_latentmoe import PRESETS, LatentMoEForCausalLM, make_preset_config
+from modeling_latentmoe import PRESETS, LatentMoEForCausalLM, is_v2_preset, make_preset_config
 from optim_latentmoe import NorMuonV4Optim
 
 DATA_REPO = "rubenfb23/parametro-golfo-train"
@@ -392,18 +392,42 @@ def build_optimizer_for_preset(preset: str, net: LatentMoEForCausalLM, args: arg
         decay_frac=args.decay_frac, decay_shape=args.decay_shape, floor=args.lr_floor,
         cautious_wd=True, use_ademamix=True, ademamix_alpha=args.ademamix_alpha,
         ademamix_beta3=args.ademamix_beta3,
+        router_no_slow_mom=args.router_no_slow_mom,
+        ademamix_slow_v=args.ademamix_slow_v,
     ), "normuon_v4+ademamix"
 
 
+class _PresetParser(argparse.ArgumentParser):
+    def parse_args(self, args=None, namespace=None):
+        opts = super().parse_args(args, namespace)
+        v2 = is_v2_preset(opts.preset)
+        if opts.batch is None:
+            opts.batch = 80 if v2 else 50
+        for key in ("router_no_slow_mom", "ademamix_slow_v"):
+            if getattr(opts, key) is None:
+                setattr(opts, key, v2)
+        return opts
+
+
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="Train Minigolfo Alberti-v3 and LatentMoE")
+    ap = _PresetParser(description="Train Minigolfo Alberti-v3 and LatentMoE")
     ap.add_argument("--preset", choices=tuple(PRESETS), required=True)
-    ap.add_argument("--moe-latent-norm", action="store_true")
+    ap.add_argument("--moe-latent-norm", "--latent-norm", action=argparse.BooleanOptionalAction)
+    ap.add_argument("--router-no-slow-mom", action=argparse.BooleanOptionalAction)
+    ap.add_argument("--ademamix-slow-v", action=argparse.BooleanOptionalAction)
+    ap.add_argument("--qb-lang-lambda", type=float)
+    ap.add_argument("--moe-act", choices=("", "situglu", "bounded_spline7", "relu2", "splinekan", "splinekan5", "splinekan7"))
+    ap.add_argument("--subspaces", type=int)
+    ap.add_argument("--attnres", action=argparse.BooleanOptionalAction)
+    ap.add_argument("--radial-gain", action=argparse.BooleanOptionalAction)
+    ap.add_argument("--qb-global", action=argparse.BooleanOptionalAction)
+    ap.add_argument("--ghost-mask", action=argparse.BooleanOptionalAction)
+    ap.add_argument("--val-proxy-cuts", default="", help="Comma-separated percentages for EMA and raw proxy BPB")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--cache-dir", type=Path, default=Path("/vol/cache"))
     ap.add_argument("--seed", type=int, default=101)
-    ap.add_argument("--max-rows", type=int, default=500_000, help="500000 for full Minigolfo; e.g. 125000 for 25% proxy")
-    ap.add_argument("--batch", type=int, default=50)
+    ap.add_argument("--max-rows", type=int, default=500_000, help="500000 for full Minigolfo; e.g. 125000 for 25%% proxy")
+    ap.add_argument("--batch", type=int, help="Defaults to 80 for v2 and ++, otherwise 50")
     ap.add_argument("--micro", type=int, help="Defaults to batch for Alberti, at most 10 for LatentMoE")
     ap.add_argument("--cuts", type=str, default="10,25,50,75,100")
     ap.add_argument("--ademamix-alpha", type=float, default=4.0)
@@ -440,6 +464,38 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def training_config(args):
+    cfg = make_preset_config(args.preset, moe_latent_norm=args.moe_latent_norm)
+    for attr, value in (
+        ("moe_act", args.moe_act), ("moe_subspaces", args.subspaces),
+        ("moe_radial_gain", args.radial_gain), ("latent_attnres_unet", args.attnres),
+        ("moe_qb_lang_lambda", args.qb_lang_lambda), ("moe_qb_global", args.qb_global),
+        ("moe_ghost_mask", args.ghost_mask),
+    ):
+        if value is not None:
+            setattr(cfg, attr, value)
+    cfg.validate_routing()
+    return cfg
+
+
+@torch.no_grad()
+def router_health(net, report):
+    """Step-wide selected ghost rate, maximum absolute weight and mean layer load CV."""
+    layers = [layer for layer in net.layers if layer.is_moe]
+    result = {}
+    if report and layers:
+        loads = torch.stack([layer._health_load for layer in layers]).float()
+        cv = loads.std(-1, correction=0) / loads.mean(-1).clamp_min(1e-12)
+        ghosts = torch.stack([layer._health_ghosts for layer in layers]).sum()
+        w = torch.stack([layer.router.weight.abs().max() for layer in layers]).max()
+        stats = torch.stack([w, ghosts / loads.sum().clamp_min(1), cv.mean()]).tolist()
+        result = dict(zip(("router_max_w", "router_ghost_frac", "router_cv"), stats))
+    for layer in layers:
+        layer._health_load.zero_()
+        layer._health_ghosts.zero_()
+    return result
+
+
 def run_training(args: argparse.Namespace) -> dict:
     device = "cuda" if torch.cuda.is_available() else "cpu"
     if device == "cuda":
@@ -455,6 +511,12 @@ def run_training(args: argparse.Namespace) -> dict:
     if batch <= 0 or micro <= 0 or batch % micro or not 0 < args.max_rows <= 500_000 or args.max_rows % batch:
         raise ValueError("Require 0 < rows <= 500k, a whole number of batches and microbatches")
     steps = args.max_rows // batch
+    cfg = training_config(args)
+    proxy_pcts = sorted({int(x) for x in args.val_proxy_cuts.split(",") if x.strip()})
+    if any(p < 1 or p > 100 for p in proxy_pcts):
+        raise ValueError("Proxy cuts must be percentages from 1 to 100")
+    proxy_steps = {p: max(1, steps * p // 100) for p in proxy_pcts}
+    proxy_file = args.out / "proxy_cuts.json"
     tok_path = ensure_tokenizer(args.cache_dir)
     train_rows, lids, is_wiki = open_prefix(args.cache_dir, args.max_rows)
     if args.smooth_ramp:
@@ -466,11 +528,12 @@ def run_training(args: argparse.Namespace) -> dict:
         row_weights = np.ones(args.max_rows, dtype=np.float32)
     router_bal_weights = compute_row_weights(lids, is_wiki, lang_alpha=1.0, byte_lang_beta=0.35, wiki_boost=1.0)
 
-    val_bundle = ensure_val_proxy(args.cache_dir, tok_path) if args.eval_proxy else None
+    val_bundle = ensure_val_proxy(args.cache_dir, tok_path) if args.eval_proxy or proxy_pcts else None
 
     torch.manual_seed(args.seed)
-    cfg = make_preset_config(args.preset, moe_latent_norm=args.moe_latent_norm)
     net = LatentMoEForCausalLM(cfg).to(device).train()
+    for layer in net.layers:
+        layer._track_health = True
     if cfg.lex_v4_tables > 0:
         c_tbl, s_tbl, p_tbl, s4_tbl = compute_lex_v4_tables(tok_path, bytelevel_utf8=True)
         net.canon_table.copy_(c_tbl.to(device))
@@ -485,6 +548,8 @@ def run_training(args: argparse.Namespace) -> dict:
     default_ema = 0.0020 if eff_floor > 0.0 else 0.0
     ema_rate = args.ema_rate if args.ema_rate is not None else default_ema
     use_ema = ema_rate > 0.0
+    if proxy_pcts and not use_ema:
+        raise ValueError("--val-proxy-cuts requires a positive EMA rate to compare EMA and raw weights")
     ema = {k: v.clone() for k, v in net.state_dict().items()} if use_ema else None
 
     # Audit exact FLOPs for this run (strictly <= 3e17!)
@@ -503,6 +568,7 @@ def run_training(args: argparse.Namespace) -> dict:
         start_step, elapsed_prev = load_snapshot(args.branch_from, net, ema, opt, device)
         print(f"BRANCHED from {args.branch_from} at step {start_step}/{steps} (elapsed_prev={elapsed_prev:.1f}s)", flush=True)
 
+    proxy_results = json.loads(proxy_file.read_text()) if start_step and proxy_file.exists() else {}
     cut_pcts = [int(x) for x in args.cuts.split(",") if x.strip()]
     cuts = {max(1, steps * p // 100): p for p in cut_pcts}
     branch_step = max(1, steps * args.save_branch_pct // 100) if args.save_branch_pct > 0 else -1
@@ -513,6 +579,9 @@ def run_training(args: argparse.Namespace) -> dict:
     meta = {
         "preset": args.preset,
         "optimizer": opt_kind,
+        "router_no_slow_mom": opt.router_no_slow_mom,
+        "ademamix_slow_v": opt.ademamix_slow_v,
+        "val_proxy_cuts": proxy_pcts,
         "use_ema": use_ema,
         "ema_rate": ema_rate,
         "smooth_ramp": args.smooth_ramp,
@@ -529,6 +598,7 @@ def run_training(args: argparse.Namespace) -> dict:
     sd_ref = net.state_dict()
     float_keys = [k for k, v in sd_ref.items() if v.is_floating_point()]
     params = [sd_ref[k] for k in float_keys]
+    step_keys = [k for k in sd_ref if k.endswith(".rad_step")]
     ema_vals = [ema[k] for k in float_keys] if ema is not None else None
     t0 = time.monotonic()
     last_save = t0
@@ -577,6 +647,8 @@ def run_training(args: argparse.Namespace) -> dict:
                         router_row_weights=b_rbw,
                     )
                     scaled = part * (micro / batch)
+                if use_compile and cfg.moe_qb_global:
+                    net.collect_quantiles()
                 scaled.backward()
                 loss_acc += scaled.detach()
                 rn = tok_nll.mean(dim=-1).cpu().numpy()
@@ -603,13 +675,17 @@ def run_training(args: argparse.Namespace) -> dict:
             if ema_vals is not None:
                 alpha = max(1.0 / step, ema_rate)
                 torch._foreach_lerp_(ema_vals, params, alpha)
+                for key in step_keys:
+                    ema[key].copy_(sd_ref[key])
 
             if step == branch_step:
                 b_path = args.out / f"branch_{args.save_branch_pct}" / "state.pt"
                 save_snapshot(b_path, step, elapsed_prev + (time.monotonic() - t0), net, ema, opt)
                 print(f"Saved cooldown branch snapshot at step {step}/{steps} -> {b_path}", flush=True)
 
-            if step <= 3 or step % 100 == 0 or step in cuts or step == steps:
+            log_step = step <= 3 or step % 100 == 0 or step in cuts or step in proxy_steps.values() or step == steps
+            health = router_health(net, log_step)
+            if log_step:
                 if device.startswith("cuda"):
                     torch.cuda.synchronize()
                 elapsed = elapsed_prev + (time.monotonic() - t0)
@@ -617,6 +693,7 @@ def run_training(args: argparse.Namespace) -> dict:
                     "step": step,
                     "tokens": step * batch * SEQ_LEN,
                     "loss": round(float(loss_acc), 5),
+                    **health,
                     "unw_nll": round(unw_acc, 5),
                     "lang_nll": {
                         l: round(lang_sum[k] / max(1, lang_cnt[k]), 5)
@@ -638,6 +715,21 @@ def run_training(args: argparse.Namespace) -> dict:
                     save_snapshot(resume_file, step, elapsed, net, ema, opt)
                     last_save = time.monotonic()
 
+            if step in proxy_steps.values():
+                t_ev = time.monotonic()
+                result = {"step": step}
+                for label, state in (("ema", ema), ("raw", net.state_dict())):
+                    result[label] = eval_val_proxy(net, state, val_bundle, device, batch_size=min(16, micro))
+                result["eval_s"] = round(time.monotonic() - t_ev, 2)
+                for pct, at_step in proxy_steps.items():
+                    if step == at_step:
+                        proxy_results[str(pct)] = result
+                        print(f"PROXY_CUT {pct}% EMA={result['ema']['proxy_bpb_exam']} "
+                              f"raw={result['raw']['proxy_bpb_exam']}", flush=True)
+                tmp = proxy_file.with_suffix(".tmp")
+                tmp.write_text(json.dumps(proxy_results, indent=2) + "\n", encoding="utf-8")
+                os.replace(tmp, proxy_file)
+
             if step in cuts:
                 ck_name = f"ck_{cuts[step]:03d}"
                 export_sd = ema if ema is not None else net.state_dict()
@@ -648,13 +740,14 @@ def run_training(args: argparse.Namespace) -> dict:
 
     elapsed = elapsed_prev + (time.monotonic() - t0)
     proxy_res = None
-    if val_bundle is not None:
+    if args.eval_proxy:
         t_ev = time.monotonic()
         eval_sd = ema if ema is not None else net.state_dict()
-        proxy_main = eval_val_proxy(net, eval_sd, val_bundle, device)
+        final_cut = proxy_results.get("100")
+        proxy_main = final_cut["ema"] if final_cut else eval_val_proxy(net, eval_sd, val_bundle, device)
         proxy_res = {"main": proxy_main, "eval_s": round(time.monotonic() - t_ev, 2)}
         if args.save_raw_ck100 and ema is not None:
-            proxy_res["raw"] = eval_val_proxy(net, net.state_dict(), val_bundle, device)
+            proxy_res["raw"] = final_cut["raw"] if final_cut else eval_val_proxy(net, net.state_dict(), val_bundle, device)
         (args.out / "proxy_eval.json").write_text(json.dumps(proxy_res, indent=2) + "\n", encoding="utf-8")
         print("PROXY_EVAL:", json.dumps(proxy_main), flush=True)
 
