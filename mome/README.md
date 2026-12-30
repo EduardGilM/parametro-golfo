@@ -8,6 +8,7 @@ Cada experimento usa el prefijo del primer fragmento oficial, en orden, sin repe
 - `baseline_mome_adamw_uniform` aplica el LR del baseline también a los bancos. En las demás recetas con memoria, los bancos usan AdamW con LR máximo 0,02, betas (0,8, 0,995), epsilon 1e-10 y decaimiento 0,001.
 - `mome_super` usa 16 capas de ancho 640, GQA 10/5, SwiGLU de ancho 1.536, RMSNorm, QK-Norm, RoPE, atención con puerta, conexiones U-Net, residuos de embedding y valor inicial, y convolución causal de cuatro posiciones. Las capas impares usan bancos por token con 24 ranuras. Las pares a partir de la segunda comparten un banco de 98.304 bigramas con 12 ranuras. Cada cabeza KV selecciona dos ranuras por consulta. Un puntero causal mezcla la distribución del vocabulario con la probabilidad de copiar tokens visibles. EOS inicia el documento siguiente y reinicia posiciones, atención, convolución, bigramas y copia.
 - `mome_super_noptr` elimina el puntero. `mome_super_dense_ablation` conserva el puntero y elimina los dos tipos de memoria. Las tres usan Muon con cinco iteraciones de Newton-Schulz y Q, K, V separados, AdamW para los demás pesos y calendario WSD. La EMA opcional excluye los bancos.
+- `mome_ultra` escala a 18 capas de ancho 640 con atención desacoplada Q=512 / KV=256 (GQA 8/4, puerta SDPA por cabeza), FFN Sparse MoE-32 ReLU² (`top_k=3`, ancho 384 + experto compartido 1.024, balanceo dual sin pérdida de sesgo + auxiliar `0,005`), MoME en las 9 capas impares (24 ranuras) + Compound Bigram-MoME `n=12` (196.608 cubetas × 12 ranuras) en las 9 pares incluida la capa 0, y cabeza causal de 3 ramas (LM + puntero de 4 cabezas con sesgo de recencia + copia exacta de continuaciones por sufijo 1–4 gramas). `mome_ultra_nomome` es la ablación idéntica sin memorias MoME.
 
 La combinación de memorias por token y por bigrama es una variante experimental inspirada en la tabla 4 de [Li, Sigal y Liao, MoME](https://arxiv.org/abs/2609.15126). La implementación de referencia [nanochat](https://github.com/jojo23333/Mixutre-Of-Memory-Embedding) usa una función de dos multiplicadores para el índice de bigramas. Se conserva su aviso MIT en `NOTICE`. El GPT deriva de `baseline/model.py` de CervantesLabs. La auditoría sigue la convención causal de Iznardo, PR 159, y añade reservas para el optimizador.
 
@@ -23,6 +24,8 @@ La combinación de memorias por token y por bigrama es una variante experimental
 | mome_super | 361741803 | 84927339 | 254765710950912000 | 289678885827393888 |
 | mome_super_noptr | 361659242 | 84844778 | 254518043802624000 | 289239228807181632 |
 | mome_super_dense_ablation | 84030759 | 84030759 | 252076143094272000 | 287004892033700064 |
+| mome_ultra | 713910859 | 79859275 | 239562492019200000 | 280991332752377184 |
+| mome_ultra_nomome | 335590459 | 79017019 | 237035885732352000 | 278472608936018784 |
 
 A 3.636 pasos, el control denso consume 272651584536576000 y 298079353936576512 FLOPs respectivamente. Los dos controles con memoria consumen 274539100667904000 y 299943153120098304.
 

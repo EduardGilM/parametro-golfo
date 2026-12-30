@@ -60,30 +60,56 @@ class MoMEOptimizer:
         self.ema_decay = ema_decay
         self.ema = {}
         self.params = dict(model.named_parameters())
+        self.moe_modules = [m for m in model.modules() if hasattr(m, "update_router_bias")]
         self.muon = {}
         self.momentum = {}
         self.groups = defaultdict(list)
+        self.groups_3d = defaultdict(list)
         buckets = defaultdict(list)
         uniform = cfg.preset == "baseline_mome_adamw_uniform"
+        q_width = cfg.num_attention_heads * cfg.head_dim
+        kv_width = cfg.num_key_value_heads * cfg.head_dim
         for name, p in self.params.items():
             if ema_decay and not is_memory(name):
                 self.ema[name] = p.detach().clone()
             if is_memory(name) and not uniform:
                 buckets["memory"].append(p)
             elif cfg.modern and name.endswith(
-                (".qkv.weight", ".proj.weight", ".up.weight", ".down.weight", ".ff_gate.weight")
+                (
+                    ".qkv.weight",
+                    ".proj.weight",
+                    ".up.weight",
+                    ".down.weight",
+                    ".ff_gate.weight",
+                    ".moe.shared_up.weight",
+                    ".moe.shared_down.weight",
+                    ".moe.w1",
+                    ".moe.w2",
+                )
             ):
                 self.muon[name] = p
-                widths = [p.size(0)]
-                if name.endswith(".qkv.weight"):
-                    kv = cfg.num_key_value_heads * cfg.hidden_size // cfg.num_attention_heads
-                    widths = [cfg.hidden_size, kv, kv]
-                for part in p.split(widths, dim=0):
-                    self.groups[tuple(part.shape)].append(part)
-            elif p.ndim < 2 or any(k in name for k in ("gate.", "router.", "g_proj.", "canon.")):
+                if p.ndim == 3:
+                    self.groups_3d[tuple(p.shape)].append(p)
+                else:
+                    widths = [q_width, kv_width, kv_width] if name.endswith(".qkv.weight") else [p.size(0)]
+                    for part in p.split(widths, dim=0):
+                        self.groups[tuple(part.shape)].append(part)
+            elif p.ndim < 2 or any(
+                k in name
+                for k in (
+                    "gate.",
+                    "router.",
+                    "g_proj.",
+                    "canon.",
+                    "head_mix.",
+                    "suf_len_proj.",
+                    "dist_slope",
+                )
+            ):
                 buckets["no_decay"].append(p)
             else:
                 buckets["decay"].append(p)
+        self._q_width, self._kv_width = q_width, kv_width
         adam_groups = []
         for key, params in buckets.items():
             if key == "memory":
@@ -104,19 +130,22 @@ class MoMEOptimizer:
             g["lr"] = g["peak"] * factor
         self.adam.step()
         updates = defaultdict(list)
+        updates_3d = defaultdict(list)
         for name, p in self.muon.items():
             if name not in self.momentum:
                 self.momentum[name] = torch.zeros_like(p)
             buf = self.momentum[name]
             buf.lerp_(p.grad, 0.05)
             u = p.grad.lerp(buf, 0.95)
-            if name.endswith(".qkv.weight"):
-                q, kv = p.size(1), (p.size(0) - p.size(1)) // 2
-                pieces = u.split((q, kv, kv))
+            if p.ndim == 3:
+                updates_3d[tuple(p.shape)].append(u)
             else:
-                pieces = (u,)
-            for part in pieces:
-                updates[tuple(part.shape)].append(part)
+                if name.endswith(".qkv.weight"):
+                    pieces = u.split((self._q_width, self._kv_width, self._kv_width))
+                else:
+                    pieces = (u,)
+                for part in pieces:
+                    updates[tuple(part.shape)].append(part)
         lr = self.muon_lr * factor
         for shape, tensors in updates.items():
             delta = orthogonalize(torch.stack(tensors), self.ns_iters)
@@ -126,6 +155,17 @@ class MoMEOptimizer:
             w = torch.stack(params)
             delta.addcmul_(w, (w * delta > 0).to(w.dtype), value=0.1)
             torch._foreach_add_(params, list(delta.unbind()), alpha=-lr * scale)
+        for shape, tensors in updates_3d.items():
+            e_cnt, out_d, in_d = shape
+            stacked = torch.stack(tensors).reshape(-1, out_d, in_d)
+            delta = orthogonalize(stacked, self.ns_iters).reshape(len(tensors), e_cnt, out_d, in_d)
+            scale = math.sqrt(max(1, out_d / in_d))
+            params = self.groups_3d[shape]
+            w = torch.stack(params)
+            delta.addcmul_(w, (w * delta > 0).to(w.dtype), value=0.1)
+            torch._foreach_add_(params, list(delta.unbind()), alpha=-lr * scale)
+        for m in self.moe_modules:
+            m.update_router_bias()
         for name, shadow in self.ema.items():
             shadow.lerp_(self.params[name], 1 - self.ema_decay)
 
@@ -159,6 +199,10 @@ class MoMEOptimizer:
         for shape, group in self.groups.items():
             a, b = sorted(shape)
             ns += len(group) * self.ns_iters * 2 * a * a * (a + 2 * b)
+        for shape, group in self.groups_3d.items():
+            e_cnt, out_d, in_d = shape
+            a, b = sorted((out_d, in_d))
+            ns += len(group) * e_cnt * self.ns_iters * 2 * a * a * (a + 2 * b)
         adam = sum(p.numel() for g in self.adam.param_groups for p in g["params"])
         muon = sum(p.numel() for p in self.muon.values())
         return {

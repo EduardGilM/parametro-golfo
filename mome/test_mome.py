@@ -22,6 +22,8 @@ from mome.data import ROOT, TOKENIZER, load_rows
 from mome.flops_audit import MINIGOLFO_CAP, count_model_params
 from mome.modeling_mome import (
     MoMEGolfoForCausalLM,
+    _moe_bmm_dispatch,
+    _moe_exact_dispatch,
     bigram_hash,
     export_hf_checkpoint,
     layout,
@@ -40,6 +42,16 @@ def small(preset="mome_super", **overrides):
         "vocab_size": 128,
         "pointer_dim": 8,
     }
+    if preset.startswith("mome_ultra"):
+        options.update(
+            head_dim=6,
+            num_moe_experts=4,
+            moe_topk=2,
+            moe_expert_dim=16,
+            moe_shared_dim=24,
+            pointer_heads=2,
+            bigram_buckets=256,
+        )
     options.update(overrides)
     return MoMEGolfoConfig(preset, **options)
 
@@ -68,12 +80,19 @@ class TestMoME(unittest.TestCase):
                 self.assertTrue(torch.equal(full[name], value), name)
 
     def test_gradients_and_loss(self):
+        x_suf = torch.tensor([[1, 12, 99, 12, 17, 12, 17, 19], [7, 18, 55, 18, 19, 18, 19, 24]])
         for preset in PRESETS:
             with self.subTest(preset=preset):
                 m = MoMEGolfoForCausalLM(small(preset))
-                expected = m(self.x, labels=self.x).loss
-                loss = m(self.x[:, :-1], targets=self.x[:, 1:])
-                torch.testing.assert_close(loss, expected)
+                x = x_suf if preset.startswith("mome_ultra") else self.x
+                m.eval()
+                expected = m(x, labels=x).loss
+                eval_loss = m(x[:, :-1], targets=x[:, 1:])
+                torch.testing.assert_close(eval_loss, expected)
+                m.train()
+                loss = m(x[:, :-1], targets=x[:, 1:])
+                if m.config.num_moe_experts == 0:
+                    torch.testing.assert_close(loss, expected)
                 loss.backward()
                 for name, p in m.named_parameters():
                     self.assertIsNotNone(p.grad, name)
@@ -81,12 +100,34 @@ class TestMoME(unittest.TestCase):
                     if is_memory(name):
                         self.assertTrue((p.grad == 0).any())
                         self.assertLessEqual(p.abs().max().item(), (3 / 32) ** 0.5)
-                    if "router." in name or "value_gate." in name:
+                    if (".mome.router." in name or ".bigram.router." in name or "value_gate." in name):
                         self.assertFalse(p.any(), name)
                 opt = MoMEOptimizer(m, ema_decay=0.9)
                 opt.step()
                 self.assertTrue(all(p.isfinite().all() for p in m.parameters()))
                 self.assertFalse(any(is_memory(n) for n in opt.ema))
+
+    def test_moe_bmm_and_zero_suffix_matches(self):
+        torch.manual_seed(7)
+        x = torch.randn(19, 32, requires_grad=True)
+        w1 = torch.randn(4, 16, 32, requires_grad=True)
+        w2 = torch.randn(4, 32, 16, requires_grad=True)
+        idx = torch.randint(0, 4, (19, 2))
+        w = torch.rand(19, 2, requires_grad=True)
+        out_exact = _moe_exact_dispatch(x, idx, w, w1, w2)
+        g_exact = torch.autograd.grad(out_exact.square().mean(), (x, w1, w2, w))
+        out_bmm = _moe_bmm_dispatch(x, idx, w, w1, w2)
+        g_bmm = torch.autograd.grad(out_bmm.square().mean(), (x, w1, w2, w))
+        torch.testing.assert_close(out_bmm, out_exact, atol=1e-4, rtol=1e-4)
+        for a, b in zip(g_bmm, g_exact):
+            torch.testing.assert_close(a, b, atol=1e-4, rtol=1e-4)
+        # Ensure zero suffix matches produce finite loss and finite gradients.
+        m = MoMEGolfoForCausalLM(small("mome_ultra")).train()
+        uniq = torch.arange(2, 18).view(2, 8)
+        loss = m(uniq[:, :-1], targets=uniq[:, 1:])
+        self.assertTrue(loss.isfinite())
+        loss.backward()
+        self.assertTrue(all(p.grad is not None and p.grad.isfinite().all() for p in m.parameters()))
 
     @torch.no_grad()
     def test_padding_and_causality(self):
@@ -156,19 +197,20 @@ class TestMoME(unittest.TestCase):
     def test_lm_eval(self):
         from lm_eval.models.huggingface import HFLM
 
-        with tempfile.TemporaryDirectory() as d:
-            model = MoMEGolfoForCausalLM(small(vocab_size=16384, bigram_buckets=512)).eval()
-            export_hf_checkpoint(model, TOKENIZER, d)
-            hf = HFLM(
-                pretrained=d,
-                prefix_token_id=1,
-                trust_remote_code=True,
-                dtype="float32",
-                device="cpu",
-                batch_size=2,
-            )
-            self.assertEqual((hf.prefix_token_id, hf.max_length), (1, 1000))
-            torch.testing.assert_close(hf._model_call(self.x), model(self.x).logits)
+        for preset in ("mome_super", "mome_ultra"):
+            with self.subTest(preset=preset), tempfile.TemporaryDirectory() as d:
+                model = MoMEGolfoForCausalLM(small(preset, vocab_size=16384, bigram_buckets=512)).eval()
+                export_hf_checkpoint(model, TOKENIZER, d)
+                hf = HFLM(
+                    pretrained=d,
+                    prefix_token_id=1,
+                    trust_remote_code=True,
+                    dtype="float32",
+                    device="cpu",
+                    batch_size=2,
+                )
+                self.assertEqual((hf.prefix_token_id, hf.max_length), (1, 1000))
+                torch.testing.assert_close(hf._model_call(self.x), model(self.x).logits)
 
     def test_optimizer_groups_and_cli(self):
         args = train.parse_args(["--mome-slots", "10", "--bigram-slots", "6", "--no-use-pointer"])
@@ -185,7 +227,8 @@ class TestMoME(unittest.TestCase):
             elif model.config.use_mome:
                 self.assertEqual(groups["memory"]["betas"], (0.8, 0.995))
             if model.config.modern:
-                self.assertEqual(len(opt.groups[(16, 32)]), 8)
+                kv = model.config.num_key_value_heads * model.config.head_dim
+                self.assertEqual(len(opt.groups[(kv, model.config.hidden_size)]), 8)
             self.assertGreater(opt.total_flops(1), 0)
         for schedule in ("cosine", "wsd"):
             self.assertLess(lr_factor(0, 100, schedule), lr_factor(1, 100, schedule))
@@ -193,49 +236,53 @@ class TestMoME(unittest.TestCase):
 
     def test_resume(self):
         rows = np.random.default_rng(42).integers(0, 128, (4, 1001), dtype=np.uint16)
-        with (
-            tempfile.TemporaryDirectory() as d,
-            patch.object(train, "load_rows", return_value=rows),
-            patch.object(train, "model_config", side_effect=lambda a: small()),
-        ):
-            args = train.parse_args(
-                [
-                    "--device",
-                    "cpu",
-                    "--max-rows",
-                    "4",
-                    "--batch",
-                    "2",
-                    "--microbatch",
-                    "1",
-                    "--cuts",
-                    "50,100",
-                    "--ema-decay",
-                    ".95",
-                    "--salida",
-                    str(Path(d) / "full"),
-                ]
-            )
-            train.train(args)
-            expected = torch.load(args.salida / "resume.pt", weights_only=True)
-            args.salida = Path(d) / "split"
+        for preset in ("mome_super", "mome_ultra"):
             with (
-                patch.object(train, "export_hf_checkpoint", side_effect=[None, RuntimeError("interrupt")]),
-                self.assertRaisesRegex(RuntimeError, "interrupt"),
+                self.subTest(preset=preset),
+                tempfile.TemporaryDirectory() as d,
+                patch.object(train, "load_rows", return_value=rows),
+                patch.object(train, "model_config", side_effect=lambda a, p=preset: small(p)),
             ):
+                args = train.parse_args(
+                    [
+                        "--preset",
+                        preset,
+                        "--device",
+                        "cpu",
+                        "--max-rows",
+                        "4",
+                        "--batch",
+                        "2",
+                        "--microbatch",
+                        "1",
+                        "--cuts",
+                        "50,100",
+                        "--ema-decay",
+                        ".95",
+                        "--salida",
+                        str(Path(d) / "full"),
+                    ]
+                )
                 train.train(args)
-            train.train(args)
-            actual = torch.load(args.salida / "resume.pt", weights_only=True)
-            # Optimizer group metadata includes strings and None, outside assert_close's domain.
-            self.assertEqual(
-                actual["optimizer"]["adam"].pop("param_groups"),
-                expected["optimizer"]["adam"].pop("param_groups"),
-            )
-            for key in ("model", "optimizer", "rng"):
-                torch.testing.assert_close(actual[key], expected[key], rtol=0, atol=0)
-            args.semilla += 1
-            with self.assertRaisesRegex(ValueError, "Incompatible"):
+                expected = torch.load(args.salida / "resume.pt", weights_only=True)
+                args.salida = Path(d) / "split"
+                with (
+                    patch.object(train, "export_hf_checkpoint", side_effect=[None, RuntimeError("interrupt")]),
+                    self.assertRaisesRegex(RuntimeError, "interrupt"),
+                ):
+                    train.train(args)
                 train.train(args)
+                actual = torch.load(args.salida / "resume.pt", weights_only=True)
+                # Optimizer group metadata includes strings and None, outside assert_close's domain.
+                self.assertEqual(
+                    actual["optimizer"]["adam"].pop("param_groups"),
+                    expected["optimizer"]["adam"].pop("param_groups"),
+                )
+                for key in ("model", "optimizer", "rng"):
+                    torch.testing.assert_close(actual[key], expected[key], rtol=0, atol=0)
+                args.semilla += 1
+                with self.assertRaisesRegex(ValueError, "Incompatible"):
+                    train.train(args)
 
     def test_official_verifiers(self):
         for path, marker in [
@@ -262,7 +309,11 @@ class TestMoME(unittest.TestCase):
                 self.assertTrue(m.training)
                 self.assertTrue(all(v.grad is None for v in m.parameters()))
                 self.assertEqual(
-                    p["backbone_dense"] + p["router_and_gate"] + p["mome_memory_total"], p["total"]
+                    p["backbone_dense"]
+                    + p["router_and_gate"]
+                    + p["mome_memory_total"]
+                    + p["moe_routed_inactive"],
+                    p["total"],
                 )
                 self.assertLessEqual(report["flops_6nd_active"], MINIGOLFO_CAP)
                 if m.config.modern:

@@ -14,7 +14,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils.flop_counter import FlopCounterMode
 
 from .configuration_mome import PRESETS, MoMEGolfoConfig
-from .modeling_mome import MoMEGolfoForCausalLM, MoMEValueBlock
+from .modeling_mome import MoMEGolfoForCausalLM, MoMEValueBlock, SparseMoEReLU2
 from .optim import MoMEOptimizer, is_memory
 
 MINIGOLFO_CAP = 300_000_000_000_000_000
@@ -23,20 +23,25 @@ MINIGOLFO_CAP = 300_000_000_000_000_000
 def count_model_params(model):
     total = sum(p.numel() for p in model.parameters())
     tables = sum(p.numel() for name, p in model.named_parameters() if is_memory(name))
-    routers = active = 0
+    routers = active = moe_total = moe_active = 0
     for module in model.modules():
         if isinstance(module, MoMEValueBlock):
             routers += sum(p.numel() for sub in (module.router, module.value_gate) for p in sub.parameters())
             # Count K reads per KV head and per use even if indices coincide.
-            active += (
-                module.heads * module.topk * model.config.hidden_size // model.config.num_attention_heads
-            )
+            active += module.heads * module.topk * model.config.head_dim
+        elif isinstance(module, SparseMoEReLU2):
+            moe_total += module.w1.numel() + module.w2.numel()
+            moe_active += module.topk * 2 * module.expert_dim * model.config.hidden_size
+    moe_inactive = moe_total - moe_active
     return {
         "total": total,
-        "active_per_token": total - tables + active,
+        "active_per_token": total - tables - moe_inactive + active,
         "mome_memory_total": tables,
         "mome_memory_active_per_token": active,
-        "backbone_dense": total - tables - routers,
+        "moe_routed_total": moe_total,
+        "moe_routed_active_per_token": moe_active,
+        "moe_routed_inactive": moe_inactive,
+        "backbone_dense": total - tables - routers - moe_inactive,
         "router_and_gate": routers,
     }
 
@@ -67,15 +72,18 @@ def audit_flops(model, steps, batch, seq_len=1000, opt=None, device="cpu"):
         model.train(training)
     measured = int(counter.get_total_flops())
     # Independent formula catches backend/counter changes and missing gradients.
-    matrices = model.emb.weight.numel() + sum(
-        m.weight.numel() for m in model.modules() if isinstance(m, torch.nn.Linear)
+    matrices = (
+        model.emb.weight.numel()
+        + sum(m.weight.numel() for m in model.modules() if isinstance(m, torch.nn.Linear))
+        + params["moe_routed_active_per_token"]
     )
-    attn = 12 * cfg.hidden_size * cfg.num_hidden_layers * seq_len**2
-    pointer = 6 * cfg.pointer_dim * seq_len**2 if cfg.use_pointer_head else 0
+    q_width = cfg.num_attention_heads * cfg.head_dim
+    attn = 12 * q_width * cfg.num_hidden_layers * seq_len**2
+    pointer = 6 * (cfg.pointer_heads * cfg.pointer_dim) * seq_len**2 if cfg.use_pointer_head else 0
     expected = matrices * 6 * seq_len + attn + pointer
     if measured != expected:
         raise RuntimeError(f"FlopCounterMode counted {measured} FLOPs per row, expected {expected}")
-    upper = 6 * cfg.hidden_size * cfg.num_hidden_layers * seq_len * (seq_len - 1)
+    upper = 6 * q_width * cfg.num_hidden_layers * seq_len * (seq_len - 1)
     causal = (measured - upper) * steps * batch
     conv = 6 * tokens * sum(p.numel() for n, p in model.named_parameters() if ".canon." in n)
     hashing = 16 * tokens if cfg.bigram_layers else 0

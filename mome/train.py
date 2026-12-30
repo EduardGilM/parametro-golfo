@@ -48,13 +48,21 @@ def parse_args(argv=None):
         "bigram-slots",
         "bigram-topk",
         "bigram-buckets",
+        "pointer-heads",
         "pointer-dim",
         "canon-kernel",
+        "num-moe-experts",
+        "moe-topk",
+        "moe-expert-dim",
+        "moe-shared-dim",
     ):
         ap.add_argument("--" + name, type=int)
+    for name in ("moe-aux-loss-coef", "moe-bias-lr"):
+        ap.add_argument("--" + name, type=float)
     for name in (
         "mome",
         "pointer",
+        "suffix-copy",
         "bigram-mome",
         "unet",
         "x0",
@@ -77,7 +85,7 @@ def parse_args(argv=None):
     if args.salida is None:
         args.salida = ROOT / "resultados/mome" / f"{args.preset}-s{args.semilla}-r{args.max_rows}"
     if args.lr_schedule is None:
-        args.lr_schedule = "wsd" if args.preset.startswith("mome_super") else "cosine"
+        args.lr_schedule = "wsd" if args.preset.startswith(("mome_super", "mome_ultra")) else "cosine"
     return args
 
 
@@ -95,7 +103,14 @@ def model_config(args):
             "bigram_buckets",
             "memory_init",
             "canon_kernel",
+            "pointer_heads",
             "pointer_dim",
+            "num_moe_experts",
+            "moe_topk",
+            "moe_expert_dim",
+            "moe_shared_dim",
+            "moe_aux_loss_coef",
+            "moe_bias_lr",
         )
     }
     opts["use_pointer_head"] = opts.pop("use_pointer")
@@ -167,6 +182,8 @@ def train(args):
     out = args.salida
     out.mkdir(parents=True, exist_ok=True)
     cuda = args.device == "cuda"
+    if cuda:
+        torch.set_float32_matmul_precision("high")
     torch.manual_seed(args.semilla)
     model = MoMEGolfoForCausalLM(model_config(args)).to(args.device).train()
     opt = MoMEOptimizer(
