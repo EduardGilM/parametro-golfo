@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import copy
 import subprocess
 import sys
 import tempfile
@@ -18,18 +19,22 @@ REPO_ROOT = SCRIPT_DIR.parent.parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from flops_audit_megafusion import audit_flops_megafusion, count_model_params_megafusion
+from flops_audit_megafusion import audit_flops_megafusion, count_model_params_megafusion, max_steps_for_cap
 from modeling_megafusion import (
+    _eval_experts,
+    _ng_prefix_weights,
+    _prefix_attention,
+    apply_spline_kan7,
     MegaFusionConfig,
     MegaFusionForCausalLM,
     PRESET_NAMES,
     build_tokenizer_tables,
     make_megafusion_config,
 )
-from ngram_memory import build_ngram_tables, fit_and_attach_ngram_memory
+from ngram_memory import _count_pairs, build_ngram_tables, cut_split, fit_and_attach_ngram_memory, memory_budget
 from novelty_probe import measure_depth_novelty
 from optim_megafusion import MegaFusionOptimizer, is_mome_memory_param
-from train_megafusion import save_hf_checkpoint
+from train_megafusion import load_snapshot, save_hf_checkpoint, save_snapshot
 
 
 def _tiny_cfg(**overrides) -> MegaFusionConfig:
@@ -214,7 +219,7 @@ class TestMegaFusion(unittest.TestCase):
 
     def test_02_exact_parity_with_pr248_sota(self):
         """Verify sota_control produces bit/float-exact parity with PR #248 modeling_w7.py."""
-        upstream_repo = Path("/home/t3os/quijote-research/experiments/parametro-golfo")
+        upstream_repo = REPO_ROOT.parent / "parametro-golfo"
         if not (upstream_repo / ".git").exists():
             self.skipTest("Upstream parametro-golfo git repo not found locally")
         proc = subprocess.run(
@@ -553,6 +558,162 @@ class TestMegaFusion(unittest.TestCase):
             prev_doc = doc_id[:, ti]
         ax_ref = torch.stack(ax_ref_l, dim=1)
         self.assertLess((ax_fast - ax_ref).abs().max().item(), 1e-5, "Chunked Hillis-Steele AxisWrite mismatch")
+
+
+class TestRuntime(unittest.TestCase):
+    def test_packed_experts_match_independent_reference(self):
+        torch.manual_seed(821)
+        n, k, e, r, h = 131, 2, 6, 32, 16
+        x = torch.randn(n, r)
+        up = torch.randn(e, h, r) * 0.1
+        down = torch.randn(e, r, h) * 0.1
+        coeff = torch.randn(9, h) * 0.1
+        # Two unused experts and one with >2 blocks.
+        index = torch.stack([torch.zeros(n, dtype=torch.long), torch.randint(1, 4, (n,))], dim=1)
+        weights = torch.randn(n, k).softmax(-1)
+        loads = index.flatten().bincount(minlength=e).int()
+        mid = torch.einsum("nr,nkhr->nkh", x, up[index])
+        ref = torch.einsum("nkh,nkrh->nkr", apply_spline_kan7(mid, coeff), down[index])
+        ref = (ref * weights.unsqueeze(-1)).sum(1)
+        out = _eval_experts(x, index.flatten(), loads, weights, up, down, coeff)
+        torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-6)
+
+    def test_attention_prefixes_match_masked_sdpa_and_backward(self):
+        torch.manual_seed(13)
+        t = 261
+        q, k, v = (torch.randn(2, 2, t, 8, dtype=torch.float64, requires_grad=True) for _ in range(3))
+        docs = torch.zeros(2, t, dtype=torch.int64)
+        docs[0, 98:] = 1
+        docs[1, 129:] = 1
+        mask = (docs[:, :, None] == docs[:, None, :]).tril().unsqueeze(1)
+        ref = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+        out = _prefix_attention(q, k, v, mask)
+        torch.testing.assert_close(out, ref, atol=1e-12, rtol=1e-12)
+        grad = torch.randn_like(q)
+        for actual, expected in zip(torch.autograd.grad(out, (q, k, v), grad), torch.autograd.grad(ref, (q, k, v), grad)):
+            torch.testing.assert_close(actual, expected, atol=1e-12, rtol=1e-12)
+
+    def test_checkpointed_routing_matches_gradients_and_statistics(self):
+        cfg = _tiny_cfg(
+            moe_mode="latent_pp", moe_subspaces=2, moe_latent_dim=24,
+            moe_experts=8, moe_topk=4, moe_expert_dim=24, moe_latent_norm=True,
+            moe_latent_up_norm=True, moe_radial_gain=True, moe_quantile_balance=True,
+            use_latent_attnres=True, value_embeds=0, use_mome=True, mome_layers=(1, 3),
+            use_bigram_mome=True, bigram_layers=(0, 2), bigram_buckets=512,
+            use_cross_spline_shared=True, mosaic_layers=(1, 2),
+        )
+        torch.manual_seed(8)
+        a = MegaFusionForCausalLM(cfg)
+        _populate_synthetic_morph(a)
+        b = copy.deepcopy(a)
+        x = torch.randint(2, 256, (2, 17))
+        x[0, 7] = 1
+        for model, checkpointed in ((a, False), (b, True)):
+            torch.manual_seed(9)
+            loss, _, loads = model.objective(
+                x[:, :-1], x[:, 1:], router_row_weights=torch.tensor([1.0, 1.4]),
+                mome_drop=0.2, routed_drop=0.1, resid_drop=0.02, grad_checkpoint=checkpointed,
+            )
+            loss.backward()
+            for block in model.layers:
+                self.assertEqual(len(block._qb_buf), 1)
+                self.assertEqual(block._rad_count.item(), 32)
+            model.update_router_state(model.split_bal_loads(loads), gamma=0.005)
+        for p, q in zip(a.parameters(), b.parameters(), strict=True):
+            torch.testing.assert_close(p.grad, q.grad, rtol=0, atol=0)
+        for p, q in zip(a.buffers(), b.buffers(), strict=True):
+            torch.testing.assert_close(p, q, rtol=0, atol=0)
+
+    def test_saved_training_restores_dropout_and_scaler(self):
+        torch.manual_seed(92)
+        net = MegaFusionForCausalLM(_tiny_cfg())
+        _populate_synthetic_morph(net)
+        opt = MegaFusionOptimizer(net, batch=2)
+        ema = {"lag": net.lag.detach().clone()}
+        x = torch.randint(2, 256, (2, 20))
+        scaler = dict(scale=512.0, growth=19, skips=2)
+
+        def step(i):
+            net.zero_grad(set_to_none=True)
+            loss, _, _ = net.objective(x[:, :-1], x[:, 1:], resid_drop=0.25, lex_drop=0.1)
+            loss.backward()
+            opt.step(i, 100)
+            ema["lag"].lerp_(net.lag.detach(), 0.2)
+            return loss.detach()
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "resume.pt"
+            step(0)
+            save_snapshot(path, 1, 3.5, net, ema, opt, recipe_id="r", scaler=scaler)
+            expected = step(1)
+            sd = copy.deepcopy(net.state_dict())
+            expected_ema = ema["lag"].clone()
+            torch.manual_seed(123)
+            with self.assertRaises(ValueError):
+                load_snapshot(path, net, ema, opt, "cpu", recipe_id="wrong")
+            saved = load_snapshot(path, net, ema, opt, "cpu", recipe_id="r")
+            self.assertEqual(saved, (1, 3.5, scaler))
+            torch.testing.assert_close(step(1), expected, rtol=0, atol=0)
+            torch.testing.assert_close(ema["lag"], expected_ema, rtol=0, atol=0)
+            torch.testing.assert_close(net.state_dict(), sd, rtol=0, atol=0)
+
+    def test_actual_max_steps_and_replay_charge(self):
+        net = MegaFusionForCausalLM(_tiny_cfg())
+        _populate_synthetic_morph(net)
+        opt = MegaFusionOptimizer(net, batch=4, soap_freq=3)
+        opts = dict(batch=4, micro=2, seq_len=16, device="cpu", stage2_reserve=0)
+        rng = torch.get_rng_state()
+        normal = audit_flops_megafusion(net, opt, steps=7, **opts)
+        replay = audit_flops_megafusion(net, opt, steps=7, grad_checkpoint=True, **opts)
+        self.assertGreater(replay["flops_extended_causal"], normal["flops_extended_causal"])
+        self.assertEqual(normal["breakdown"]["upper_tri_sdpa_deducted"], 0)
+        steps, audit = max_steps_for_cap(net, opt, target_cap=normal["flops_reported_total"], **opts)
+        self.assertEqual(steps, 7)
+        self.assertEqual(audit, normal)
+        torch.testing.assert_close(rng, torch.get_rng_state())
+
+    def test_memory_chunks_disjoint_rows_and_cost(self):
+        # Context 3 has two retained continuations and one discarded singleton.
+        pairs = np.array([3*16384+2]*3 + [3*16384+7]*2 + [3*16384+4, 9] + [4*16384+3]*2, dtype=np.uint64)
+        ck, cb, cs, pk, pn = _count_pairs(pairs, chunk_size=2)
+        self.assertEqual(ck.tolist(), [3*16384, 4*16384])
+        self.assertEqual(cb.tolist(), [6, 2])
+        self.assertEqual(cs.tolist(), [5, 2])
+        self.assertEqual(pk.tolist(), [3*16384+2, 3*16384+7, 4*16384+3])
+        self.assertEqual(pn.tolist(), [3, 2, 2])
+        self.assertEqual(cut_split("ck_100", 500000), (499200, 499200, 800))
+        self.assertEqual(cut_split("ck_010", 61000), (60750, 60750, 250))
+        with self.assertRaises(ValueError):
+            cut_split("ck_025", 500001)
+        with self.assertRaises(ValueError):
+            cut_split("ck_050", 10)
+        budget = memory_budget(MegaFusionConfig(), 65164310, 1000)
+        self.assertEqual((budget["fit_rows"], budget["gate_params"], budget["gate_steps"]), (2050, 4744, 250))
+        self.assertLess(budget["total"], 350_000_000_000_000)
+
+    def test_prefix_weights_match_sequential_bayes_at_every_token(self):
+        torch.manual_seed(29)
+        ids = torch.tensor([[1, 5, 2, 2, 1, 3, 4, 1], [1, 2, 3, 4, 5, 0, 2, 2]])
+        net = torch.rand(2, 8, 6, dtype=torch.float64).softmax(-1)
+        mass = torch.rand(2, 8, dtype=torch.float64)
+        mass[:, 0] = 1.0
+        mem = torch.rand_like(net).softmax(-1) * (1 - mass[..., None])
+        observed = mem[:, :-1].gather(-1, ids[:, 1:, None]).squeeze(-1)
+        a, b = _ng_prefix_weights(ids, net.log(), mass, observed)
+        actual = a[..., None] * net + b[..., None] * mem
+        levels = torch.tensor([0., 1., 2., 4., 8., 16.], dtype=torch.float64)
+        prior = torch.tensor([0.1, 0.5, 0.1, 0.1, 0.1, 0.1], dtype=torch.float64)
+        for row in range(len(ids)):
+            posterior = prior
+            for t, token in enumerate(ids[row]):
+                if token == 1:
+                    posterior = prior
+                elif t and token != 0:
+                    posterior = posterior * distributions[:, token]
+                    posterior = posterior / posterior.sum()
+                distributions = mass[row, t] * net[row, t] + levels[:, None] * mem[row, t]
+                distributions = distributions / distributions.sum(1, keepdim=True)
+                torch.testing.assert_close(actual[row, t], posterior @ distributions, atol=1e-7, rtol=0)
 
 
 if __name__ == "__main__":

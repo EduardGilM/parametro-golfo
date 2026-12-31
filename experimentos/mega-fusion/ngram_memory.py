@@ -22,12 +22,15 @@ import torch.nn.functional as F
 from safetensors.torch import load_file, save_file
 from transformers import AutoModelForCausalLM
 
-from modeling_megafusion import MegaFusionForCausalLM, rms_norm
+from modeling_megafusion import MegaFusionConfig, MegaFusionForCausalLM, rms_norm
 
 P_U64 = np.uint64(0x9E3779B97F4A7C15)
 LOW_U64 = np.uint64((1 << 14) - 1)
 SIGN_U64 = np.uint64(1 << 63)
 MINC = 2
+GATE_STEPS = 250  # PR #246 / #255, full-batch Adam
+GATE_WIDTH = 64
+MAX_DISTINCT_ROWS = 500_000
 
 # Disjoint (table_rows, fit_start, fit_count) per cut for 11,953 steps @ B=64 (764,992 rows, wrap=500,000)
 DEFAULT_CUT_SPLITS: dict[str, tuple[int, int, int]] = {
@@ -37,6 +40,34 @@ DEFAULT_CUT_SPLITS: dict[str, tuple[int, int, int]] = {
     "ck_075": (499_200, 499_600, 400),
     "ck_100": (499_200, 499_200, 800),
 }
+
+
+def cut_split(cut: str, seen_rows: int) -> tuple[int, int, int]:
+    """Keep calibration and tables disjoint, even if the FLOP cap shortens a run."""
+    n_table, start, count = DEFAULT_CUT_SPLITS[cut]
+    if not count < seen_rows <= MAX_DISTINCT_ROWS:
+        raise ValueError(f"{cut}: invalid number of distinct rows already seen: {seen_rows}")
+    start = min(start, seen_rows - count)
+    return min(n_table, start), start, count
+
+
+def memory_budget(cfg: MegaFusionConfig, active_params: int, seq_len: int) -> dict[str, int]:
+    """Five calibrations. Charge dense eval attention and a final gate-only pass."""
+    rows = sum(count for _, _, count in DEFAULT_CUT_SPLITS.values())
+    tokens = rows * seq_len
+    gate_params = (18 + 1) * GATE_WIDTH + (GATE_WIDTH + 1) * 6 + (cfg.hidden_size + 11) * 6
+    attn = 4 * cfg.num_hidden_layers * cfg.attn_dim * seq_len
+    forward = (2 * active_params + attn) * tokens
+    gate = (6 * GATE_STEPS + 2) * gate_params * tokens
+    return {
+        "fit_rows": rows,
+        "fit_tokens": tokens,
+        "gate_params": gate_params,
+        "gate_steps": GATE_STEPS,
+        "forward": forward,
+        "gate": gate,
+        "total": forward + gate,
+    }
 
 
 def _mix64_np(h: np.ndarray) -> np.ndarray:
@@ -55,27 +86,38 @@ def _hash_ctx_np(x: np.ndarray, order: int) -> np.ndarray:
     return _mix64_np(h) & ~LOW_U64
 
 
-def _uniq_minc(keys: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def _count_pairs(keys: np.ndarray, chunk_size: int = 2_000_000):
+    """Sort once. Count in bounded chunks without cutting any context in half.
+
+    The denominator B counts all its occurrences, including the continuations
+    with frequency 1 that do not contribute to retained mass S.
+    """
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be positive")
     keys.sort()
-    b = np.flatnonzero(np.diff(keys)) + 1
-    st = np.concatenate([[0], b])
-    counts = np.diff(np.concatenate([st, [keys.size]]))
-    uniq_k = keys[st]
-    ok = counts >= MINC
-    return uniq_k[ok], counts[ok].astype(np.uint32)
-
-
-def _sum_next_counts(ck: np.ndarray, cn: np.ndarray, pk: np.ndarray, pn: np.ndarray):
-    if pk.size == 0 or ck.size == 0:
-        return ck[:0], cn[:0], cn[:0]
-    hi = pk & ~LOW_U64
-    st = np.concatenate([[0], np.flatnonzero(np.diff(hi)) + 1])
-    uh = hi[st]
-    us = np.add.reduceat(pn.astype(np.int64), st)
-    idx = np.searchsorted(uh, ck).clip(max=uh.size - 1)
-    s_vals = np.where(uh[idx] == ck, us[idx], 0)
-    keep = s_vals > 0
-    return ck[keep], cn[keep], np.minimum(s_vals[keep], cn[keep]).astype(np.uint32)
+    chunks = []
+    start = 0
+    while start < keys.size:
+        last_key = keys[min(start + chunk_size, keys.size) - 1] | LOW_U64
+        end = int(keys.searchsorted(last_key, side="right"))
+        part = keys[start:end]
+        start = end
+        starts = np.concatenate(([0], np.flatnonzero(part[1:] != part[:-1]) + 1))
+        counts = np.diff(starts, append=len(part))
+        keep = counts >= MINC
+        if not keep.any():
+            continue
+        pk = part[starts[keep]]
+        pn = counts[keep].astype(np.uint32)
+        hi = pk & ~LOW_U64
+        first = np.concatenate(([0], np.flatnonzero(hi[1:] != hi[:-1]) + 1))
+        ck = hi[first]
+        cs = np.add.reduceat(pn, first, dtype=np.uint32)
+        cb = part.searchsorted(ck | LOW_U64, side="right") - part.searchsorted(ck)
+        chunks.append((ck, cb.astype(np.uint32), cs, pk, pn))
+    if not chunks:
+        return tuple(np.empty(0, dtype=d) for d in ("uint64", "uint32", "uint32", "uint64", "uint32"))
+    return tuple(np.concatenate(cols) for cols in zip(*chunks))
 
 
 def build_ngram_tables(
@@ -86,6 +128,10 @@ def build_ngram_tables(
     cmax: int = 7,
 ) -> Path:
     """Build sorted exact count tables for orders [cmin..cmax] on rows [0, num_rows)."""
+    if not 0 < num_rows <= min(MAX_DISTINCT_ROWS, len(tok_mm)):
+        raise ValueError(f"Invalid table row count: {num_rows}")
+    if not 1 <= cmin <= cmax < tok_mm.shape[1]:
+        raise ValueError("Invalid n-gram orders for the input row width")
     out_dir.mkdir(parents=True, exist_ok=True)
     orders = list(range(cmin, cmax + 1))
     info = {"num_rows": int(num_rows), "orders": orders, "minc": MINC, "entries": {}}
@@ -94,23 +140,19 @@ def build_ngram_tables(
     for order in orders:
         seq_l = tok_mm.shape[1]
         n_pos = num_rows * (seq_l - order)
-        res = {}
-        for kind in ("ctx", "par"):
-            keys = np.empty(n_pos, dtype=np.uint64)
-            offset = 0
-            for r0 in range(0, num_rows, 25_000):
-                r1 = min(num_rows, r0 + 25_000)
-                x = np.asarray(tok_mm[r0:r1], dtype=np.uint64)
-                h = _hash_ctx_np(x, order)
-                if kind == "par":
-                    h |= x[:, order:]
-                keys[offset : offset + h.size] = h.ravel()
-                offset += h.size
-            res[kind] = _uniq_minc(keys)
-            del keys
-        ck, cn = res["ctx"]
-        pk, pn = res["par"]
-        fk, fn, fs = _sum_next_counts(ck, cn, pk, pn)
+        keys = np.empty(n_pos, dtype=np.uint64)
+        offset = 0
+        for r0 in range(0, num_rows, 4_096):
+            x = np.asarray(tok_mm[r0:min(num_rows, r0 + 4_096)], dtype=np.uint64)
+            if x.max() > LOW_U64:
+                raise ValueError("The table format requires 14-bit token IDs")
+            h = _hash_ctx_np(x, order)
+            h |= x[:, order:]
+            keys[offset : offset + h.size] = h.ravel()
+            offset += h.size
+        del h, x
+        fk, fn, fs, pk, pn = _count_pairs(keys)
+        del keys
         np.save(out_dir / f"par_{order}.npy", pk)
         np.save(out_dir / f"parn_{order}.npy", pn)
         np.save(out_dir / f"ctxf_{order}.npy", fk)
@@ -118,8 +160,11 @@ def build_ngram_tables(
         np.save(out_dir / f"ctxs_{order}.npy", fs)
         info["entries"][str(order)] = [int(fk.size), int(pk.size)]
         print(f"  order={order}: ctx={fk.size:,} pairs={pk.size:,} ({time.monotonic() - t0:.1f}s)", flush=True)
+        del fk, fn, fs, pk, pn
 
-    (out_dir / "info.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
+    tmp = out_dir / "info.json.tmp"
+    tmp.write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(out_dir / "info.json")
     return out_dir
 
 
@@ -132,11 +177,11 @@ def _load_table_buffers(table_dir: Path, orders: list[int]) -> tuple[dict[str, t
         cs = np.load(table_dir / f"ctxs_{o}.npy").astype(np.int32)
         pk = (np.load(table_dir / f"par_{o}.npy") ^ SIGN_U64).view(np.int64)
         pa = np.load(table_dir / f"parn_{o}.npy").astype(np.int32)
-        bufs[f"ng_ck{o}"] = torch.from_numpy(ck.copy())
-        bufs[f"ng_cb{o}"] = torch.from_numpy(cb.copy())
-        bufs[f"ng_cs{o}"] = torch.from_numpy(np.minimum(cs, cb).copy())
-        bufs[f"ng_pk{o}"] = torch.from_numpy(pk.copy())
-        bufs[f"ng_pa{o}"] = torch.from_numpy(pa.copy())
+        bufs[f"ng_ck{o}"] = torch.from_numpy(ck)
+        bufs[f"ng_cb{o}"] = torch.from_numpy(cb)
+        bufs[f"ng_cs{o}"] = torch.from_numpy(np.minimum(cs, cb))
+        bufs[f"ng_pk{o}"] = torch.from_numpy(pk)
+        bufs[f"ng_pa{o}"] = torch.from_numpy(pa)
         sizes[str(o)] = [int(ck.size), int(pk.size)]
     return bufs, sizes
 
@@ -190,25 +235,33 @@ def fit_and_attach_ngram_memory(
     *,
     cmin: int = 3,
     cmax: int = 7,
-    iters: int = 600,
+    iters: int = GATE_STEPS,
     lr: float = 3e-3,
     seed: int = 0,
     device: str = "cuda",
-    batch_size: int = 8,
+    batch_size: int = 4,
+    seen_rows: int | None = None,
 ) -> dict:
     """Fit the state-aware 4,744-param gate on disjoint seen rows and emit a self-contained HF checkpoint."""
     t0 = time.monotonic()
     orders = list(range(cmin, cmax + 1))
+    info = json.loads((table_dir / "info.json").read_text(encoding="utf-8"))
+    if info["orders"] != orders or info["minc"] != MINC:
+        raise ValueError("The cached tables do not match the requested orders or threshold")
+    if seen_rows is None:
+        seen_rows = min(MAX_DISTINCT_ROWS, len(tok_mm))
+    if not (0 < info["num_rows"] <= fit_start < fit_start + fit_count <= seen_rows
+            <= min(MAX_DISTINCT_ROWS, len(tok_mm))):
+        raise ValueError("Calibration must be disjoint from the tables and inside the rows already seen")
+    if ck_dir.resolve() == out_dir.resolve() or iters < 1:
+        raise ValueError("Calibration requires a separate output directory and positive iteration count")
     bufs, sizes = _load_table_buffers(table_dir, orders)
     feats = extract_model_fit_features(ck_dir, tok_mm, fit_start, fit_count, device=device, batch_size=batch_size)
 
     cfg_dict = json.loads((ck_dir / "config.json").read_text(encoding="utf-8"))
     d_model = int(cfg_dict["hidden_size"])
-    n_branches = 11
-
-    # Instantiate lightweight container for ng_context / ng_target / ng_weights on CPU
-    from modeling_megafusion import MegaFusionConfig
-
+    # Instantiate a small container for the gate and lookup methods. Set the
+    # seed *before* initializing its first layer, independent of the HF load.
     ng_cfg = MegaFusionConfig(
         hidden_size=d_model,
         num_hidden_layers=1,
@@ -237,13 +290,16 @@ def fit_and_attach_ngram_memory(
         vocab_size=int(cfg_dict["vocab_size"]),
         ngram_cmin=cmin,
         ngram_cmax=cmax,
-        ngram_sizes=sizes,
-        ngram_gate_hidden=64,
+        # Bind the actual buffers below instead of allocating a second copy.
+        ngram_sizes={str(o): [0, 0] for o in orders},
+        ngram_gate_hidden=GATE_WIDTH,
         ngram_gate_state=True,
     )
-    holder = MegaFusionForCausalLM(ng_cfg)
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(seed)
+        holder = MegaFusionForCausalLM(ng_cfg)
     for k, v in bufs.items():
-        getattr(holder, k).copy_(v)
+        setattr(holder, k, v)
 
     arr = np.asarray(tok_mm[fit_start : fit_start + fit_count], dtype=np.int64)
     ids = torch.from_numpy(arr[:, :-1])
@@ -257,7 +313,6 @@ def fit_and_attach_ngram_memory(
     lp, ent, lmax, hs = feats["lp"], feats["ent"], feats["lmax"], feats["hs"]
     pnet = lp.exp()
 
-    torch.manual_seed(seed)
     gate_params = list(holder.ng_g1.parameters()) + list(holder.ng_g2.parameters()) + list(holder.ng_gh.parameters())
     with torch.no_grad():
         holder.ng_g2.weight.zero_()
@@ -298,7 +353,7 @@ def fit_and_attach_ngram_memory(
         ngram_cmin=cmin,
         ngram_cmax=cmax,
         ngram_sizes=sizes,
-        ngram_gate_hidden=64,
+        ngram_gate_hidden=GATE_WIDTH,
         ngram_gate_state=True,
     )
     (out_dir / "config.json").write_text(json.dumps(cfg_dict, indent=2) + "\n", encoding="utf-8")
@@ -309,6 +364,12 @@ def fit_and_attach_ngram_memory(
         "delta_nll": round(nll_mix - nll_net, 6),
         "mean_weights": mean_w,
         "orders": orders,
+        "seed": seed,
+        "table_rows": info["num_rows"],
+        "seen_rows": seen_rows,
+        "gate_params": sum(p.numel() for p in gate_params),
+        "table_entries": sum(b.numel() for b in bufs.values()),
+        "table_bytes": sum(b.numel() * b.element_size() for b in bufs.values()),
         "fit_rows": [fit_start, fit_start + fit_count],
         "iters": iters,
         "elapsed_s": round(time.monotonic() - t0, 2),
@@ -330,13 +391,18 @@ if __name__ == "__main__":
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--cmin", type=int, default=3)
     ap.add_argument("--cmax", type=int, default=7)
-    ap.add_argument("--iters", type=int, default=600)
+    ap.add_argument("--iters", type=int, default=GATE_STEPS)
+    ap.add_argument("--seen-rows", type=int, required=True, help="Distinct rows seen by this checkpoint")
     ap.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
 
     tok_mm = np.memmap(args.tokens_mm, dtype=np.uint16, mode="r", shape=(args.num_shard_rows, 1001))
+    if not 0 < args.table_rows <= args.fit_start < args.fit_start + args.fit_count <= args.seen_rows <= min(len(tok_mm), MAX_DISTINCT_ROWS):
+        ap.error("Tables and calibration must use disjoint, already-seen training rows")
     if not (args.table_dir / "info.json").is_file():
         build_ngram_tables(tok_mm, args.table_rows, args.table_dir, cmin=args.cmin, cmax=args.cmax)
+    elif json.loads((args.table_dir / "info.json").read_text())["num_rows"] != args.table_rows:
+        ap.error("Cached table length differs from --table-rows")
     fit_and_attach_ngram_memory(
         args.ck,
         args.table_dir,
@@ -347,5 +413,6 @@ if __name__ == "__main__":
         cmin=args.cmin,
         cmax=args.cmax,
         iters=args.iters,
+        seen_rows=args.seen_rows,
         device=args.device,
     )

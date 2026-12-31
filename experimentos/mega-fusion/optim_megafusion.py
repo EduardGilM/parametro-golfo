@@ -348,7 +348,7 @@ def _ns_cost(m: int, n: int, iters: int) -> int:
 def _ortho_ns(mat: torch.Tensor, iters: int) -> torch.Tensor:
     m, n = mat.shape[-2], mat.shape[-1]
     x = mat / (mat.norm(dim=(-2, -1), keepdim=True) + 1e-7)
-    if x.is_cuda:
+    if x.is_cuda and torch.cuda.get_device_capability(x.device)[0] >= 8:
         x = x.bfloat16()
     if m > n:
         x = x.mT
@@ -884,6 +884,10 @@ class MegaFusionOptimizer:
 
         if self.ademamix is not None:
             total += 8 * self.ademamix.num_params() * steps
+        # Both optimizers use dense AdamW state even for sparse lookups.
+        for sub in (self.adam, self.mome_adam):
+            if sub is not None:
+                total += 16 * steps * sum(p.numel() for g in sub.param_groups for p in g["params"])
         return total
 
     def param_summary(self) -> dict[str, int]:

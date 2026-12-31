@@ -1,14 +1,13 @@
 """Self-contained trainer for Mega-Fusion under strict Minigolfo rules (<=500k distinct rows, <=3e17 FLOPs).
 
 Integrates:
-- Exact Wave-7 training recipe (1.53 epochs = 765k rows over <=500k sequential rows,
+- Wave-7 training recipe (1.53 epochs = 765k rows over <=500k sequential rows,
   epoch-scheduled dropout including MoME dropout, 3-phase Domain Annealing, WSD 1-sqrt 40%, EMA).
 - Full Two-Sided SOAP 2D (PR #248) + NorMuon 3D NS-5 (PR #251) + Safe Dense AdEMAMix + MoME AdamW.
 - Optional Global Exact Language-Weighted Quantile Balancing (PR #236) & Iberia-MoE repetition
   assignment masking (PR #206) strictly on repeated rows (>500k).
 - Automatic live FLOPs audit BEFORE step 1 (refuses to launch if Stage 1 + Stage 2 > 3e17).
-- Optional `--auto-attach-ngram` to run Stage-2 PR #246 exact n-gram count memory automatically
-  on every exported cut.
+- Stage 2 is run separately on the exported checkpoints.
 """
 from __future__ import annotations
 
@@ -227,7 +226,8 @@ def save_hf_checkpoint(net: MegaFusionForCausalLM, state_dict: dict, tok_path: P
     }
 
 
-def save_snapshot(dst_file: Path, step: int, elapsed_s: float, net: MegaFusionForCausalLM, ema: dict | None, opt):
+def save_snapshot(dst_file: Path, step: int, elapsed_s: float, net: MegaFusionForCausalLM,
+                  ema: dict | None, opt, *, recipe_id: str, scaler: dict):
     dst_file.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "step": int(step),
@@ -235,21 +235,33 @@ def save_snapshot(dst_file: Path, step: int, elapsed_s: float, net: MegaFusionFo
         "model": {k: v.detach().cpu() for k, v in net.state_dict().items()},
         "ema": ({k: v.detach().cpu() for k, v in ema.items()} if ema is not None else None),
         "opt": opt.state_dict(),
+        "recipe_id": recipe_id,
+        "scaler": scaler,
+        "rng": torch.get_rng_state(),
+        "cuda_rng": torch.cuda.get_rng_state() if next(net.parameters()).is_cuda else None,
     }
     tmp = dst_file.with_name(dst_file.name + ".tmp")
     torch.save(payload, tmp)
     os.replace(tmp, dst_file)
 
 
-def load_snapshot(src_file: Path, net: MegaFusionForCausalLM, ema: dict | None, opt, device: str):
-    payload = torch.load(src_file, map_location=device, weights_only=False)
+def load_snapshot(src_file: Path, net: MegaFusionForCausalLM, ema: dict | None, opt, device: str,
+                  *, recipe_id: str):
+    # Avoid a second GPU-resident copy of all optimizer states on resume.
+    payload = torch.load(src_file, map_location="cpu", weights_only=True, mmap=True)
+    if payload.get("recipe_id") != recipe_id:
+        raise ValueError("The snapshot and this run have different training recipes")
     net.load_state_dict(payload["model"], strict=True)
-    if ema is not None and payload.get("ema") is not None:
+    if ema is not None:
+        if ema.keys() != payload["ema"].keys():
+            raise ValueError("EMA keys differ from the saved model")
         for k, v in payload["ema"].items():
-            if k in ema:
-                ema[k].copy_(v.to(device))
+            ema[k].copy_(v)
     opt.load_state_dict(payload["opt"], device)
-    return int(payload["step"]), float(payload.get("elapsed_s", 0.0))
+    torch.set_rng_state(payload["rng"])
+    if payload["cuda_rng"] is not None:
+        torch.cuda.set_rng_state(payload["cuda_rng"], device)
+    return int(payload["step"]), float(payload["elapsed_s"]), payload["scaler"]
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -276,6 +288,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--cfg-override", type=str, default=None, help="JSON dict of config overrides for ablations")
     ap.add_argument("--no-dropout", action="store_true")
     ap.add_argument("--no-compile", action="store_true")
+    ap.add_argument("--grad-checkpoint", action="store_true")
+    ap.add_argument("--amp-dtype", choices=("auto", "bf16", "fp16", "fp32"), default="auto")
     ap.add_argument("--save-raw-ck100", action="store_true")
     ap.add_argument("--stage2-reserve", type=int, default=DEFAULT_STAGE2_RESERVE)
     ap.add_argument("--auto-fill-budget", action="store_true", help="Auto-scale steps up to exact 3e17 cap minus Stage-2 reserve")
@@ -285,8 +299,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main():
     args = build_parser().parse_args()
-    assert args.wrap_rows <= 500_000, "Strict Minigolfo rule forbids >500,000 distinct rows!"
-    assert args.batch % args.micro == 0, "batch must be divisible by micro"
+    if not 0 < args.wrap_rows <= 500_000:
+        raise ValueError("Minigolfo uses 1..500,000 distinct sequential rows")
+    if not 0 < args.micro <= args.batch <= args.max_rows or args.batch % args.micro:
+        raise ValueError("Expected a positive integral number of batches and microbatches")
+    if args.stop_after_step is not None and args.stop_after_step <= 0:
+        raise ValueError("--stop-after-step must be positive")
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     torch.manual_seed(args.seed)
@@ -344,6 +362,7 @@ def main():
             use_ema=use_ema,
             ema_exclude_mome=True,
             stage2_reserve=args.stage2_reserve,
+            grad_checkpoint=args.grad_checkpoint,
             target_cap=MINIGOLFO_CAP,
         )
         total_rows = steps * args.batch
@@ -361,6 +380,7 @@ def main():
             use_ema=use_ema,
             ema_exclude_mome=True,
             stage2_reserve=args.stage2_reserve,
+            grad_checkpoint=args.grad_checkpoint,
         )
     print("FLOPS_AUDIT:", json.dumps(budget), flush=True)
     if not budget["within_minigolfo_cap"]:
@@ -384,23 +404,55 @@ def main():
         else None
     )
 
-    start_step, elapsed_prev = 0, 0.0
-    resume_file = args.out / "_resume" / "state.pt"
-    if resume_file.is_file():
-        start_step, elapsed_prev = load_snapshot(resume_file, net, ema, opt, device)
-        print(f"RESUMED from step {start_step}/{steps}", flush=True)
-
     cut_pcts = [int(x) for x in args.cuts.split(",") if x.strip()]
     cuts = {max(1, steps * p // 100): p for p in cut_pcts}
+    if not cut_pcts or len(cuts) != len(cut_pcts) or not all(0 < p <= 100 for p in cut_pcts):
+        raise ValueError("Checkpoints must be distinct steps between 1% and 100%")
     run_steps = min(steps, args.stop_after_step) if args.stop_after_step is not None else steps
 
-    use_compile = (not args.no_compile) and device == "cuda"
+    if args.amp_dtype == "auto":
+        has_native_bf16 = device == "cuda" and torch.cuda.get_device_capability()[0] >= 8
+        amp_dtype = torch.bfloat16 if has_native_bf16 else (torch.float16 if device == "cuda" else torch.float32)
+    elif args.amp_dtype == "bf16":
+        amp_dtype = torch.bfloat16
+    elif args.amp_dtype == "fp16":
+        amp_dtype = torch.float16
+    else:
+        amp_dtype = torch.float32
+    use_amp = (device == "cuda") and (amp_dtype in (torch.bfloat16, torch.float16))
+    if device != "cuda" and amp_dtype != torch.float32:
+        raise ValueError("The CPU trainer runs in float32")
+    if amp_dtype == torch.bfloat16 and torch.cuda.get_device_capability()[0] < 8:
+        raise ValueError("Use --amp-dtype auto on hardware without native BF16")
+    use_compile = (
+        not args.no_compile and not args.grad_checkpoint and amp_dtype == torch.bfloat16
+        and torch.cuda.get_device_capability()[0] >= 9
+    )
     obj_fn = torch.compile(net.objective, dynamic=False) if use_compile else net.objective
+    use_fp16_scaler = use_amp and (amp_dtype == torch.float16)
+    fp16_scale = 2048.0 if use_fp16_scaler else 1.0
+    fp16_growth_tracker = 0
+    fp16_skipped_steps = 0
 
     meta = {
         "preset": args.preset,
         "opt_2d": args.opt_2d,
         "expert_ns_iters": args.expert_ns_iters,
+        "torch": str(torch.__version__),
+        "device": device,
+        "precision": str(amp_dtype),
+        "compile": use_compile,
+        "dropout": not args.no_dropout,
+        "cuts": cut_pcts,
+        "ema_rate": args.ema_rate,
+        "router_bias_gamma": args.router_bias_gamma,
+        "lr_matrix": args.lr_matrix,
+        "lr_soap": args.lr_soap,
+        "lr_mome": args.lr_mome,
+        "wd_mome": args.wd_mome,
+        "train_revision": DATA_REV,
+        "shard_sha256": SHARD_SHAS[0],
+        "tokenizer_sha256": TOKENIZER_SHA256,
         "use_ademamix": not args.no_ademamix,
         "seed": args.seed,
         "batch": args.batch,
@@ -414,6 +466,22 @@ def main():
         "param_groups": opt.param_summary(),
         "config": cfg.to_dict(),
     }
+    recipe_id = hashlib.sha256(json.dumps(meta, sort_keys=True).encode()).hexdigest()
+    meta["recipe_id"] = recipe_id
+    start_step, elapsed_prev = 0, 0.0
+    resume_file = args.out / "_resume" / "state.pt"
+    if resume_file.is_file():
+        start_step, elapsed_prev, scaler = load_snapshot(
+            resume_file, net, ema, opt, device, recipe_id=recipe_id
+        )
+        fp16_scale = scaler["scale"]
+        fp16_growth_tracker = scaler["growth"]
+        fp16_skipped_steps = scaler["skips"]
+        if start_step > run_steps:
+            raise ValueError("--stop-after-step precedes the saved training step")
+        print(f"RESUMED from step {start_step}/{steps}", flush=True)
+    elif (args.out / "resumen.json").exists():
+        raise ValueError("This output directory already contains a completed run")
     (args.out / "receta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 
     sd_ref = net.state_dict()
@@ -468,7 +536,7 @@ def main():
                 row_global = torch.arange(s_idx + m0, s_idx + m1, device=device)
                 rep_mask = (row_global >= distinct_rows) if cfg.rep_assign_mask_p > 0.0 else None
 
-                with torch.autocast(device, dtype=torch.bfloat16, enabled=(device == "cuda")):
+                with torch.autocast(device, dtype=amp_dtype, enabled=use_amp):
                     loss_m, tok_nll_m, bal_cat_m = obj_fn(
                         ids_m,
                         y_m,
@@ -483,39 +551,63 @@ def main():
                         mome_drop=mome_drop_t,
                         use_grouped_mm=(device == "cuda"),
                         rep_row_mask=rep_mask,
+                        grad_checkpoint=args.grad_checkpoint,
                     )
-                (loss_m / float(n_micros)).backward()
+                scaled_loss = (loss_m / float(n_micros)) * fp16_scale if use_fp16_scaler else (loss_m / float(n_micros))
+                scaled_loss.backward()
                 net.collect_quantiles()
                 loss_acc = loss_acc + loss_m.detach() / float(n_micros)
                 bal_cat_acc = bal_cat_acc + bal_cat_m.detach()
                 unw_acc += float(tok_nll_m.mean().item()) / float(n_micros)
 
-            grad_norm = float(torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0).item())
-            lr_now = opt.step(i, steps)
-            gamma = args.router_bias_gamma if frac < 0.85 else 0.0
-            net.update_router_state(net.split_bal_loads(bal_cat_acc), gamma=gamma)
+            step_ok = True
+            if use_fp16_scaler:
+                grads_with_val = [p.grad for p in net.parameters() if p.grad is not None]
+                if grads_with_val:
+                    # Check all tensors with one transfer to the host per step.
+                    torch._foreach_mul_(grads_with_val, 1.0 / fp16_scale)
+                    step_ok = bool(torch.isfinite(torch.stack(torch._foreach_norm(grads_with_val))).all())
+                if not step_ok:
+                    fp16_skipped_steps += 1
+                    fp16_scale = max(1.0, fp16_scale * 0.5)
+                    fp16_growth_tracker = 0
+                    net.discard_router_stats()
+                    grad_norm = float("nan")
+                    lr_now = 0.0
+                else:
+                    fp16_growth_tracker += 1
+                    if fp16_growth_tracker >= 200:
+                        fp16_scale = min(65536.0, fp16_scale * 2.0)
+                        fp16_growth_tracker = 0
 
-            if ema is not None:
-                alpha_ema = max(args.ema_rate, 1.0 / float(step))
-                with torch.no_grad():
-                    for ev, p_val in zip(ema_vals, ema_params):
-                        ev.lerp_(p_val.detach().float(), alpha_ema)
+            if step_ok:
+                grad_norm = float(torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0, error_if_nonfinite=True).item())
+                lr_now = opt.step(i, steps)
+                gamma = args.router_bias_gamma if frac < 0.85 else 0.0
+                net.update_router_state(net.split_bal_loads(bal_cat_acc), gamma=gamma)
 
-            if do_log:
+                if ema is not None:
+                    alpha_ema = max(args.ema_rate, 1.0 / float(step))
+                    with torch.no_grad():
+                        torch._foreach_lerp_(ema_vals, ema_params, alpha_ema)
+
+            if do_log or not step_ok:
                 elapsed = elapsed_prev + (time.monotonic() - t0)
                 rec = {
                     "step": step,
                     "tokens": step * args.batch * SEQ_LEN,
                     "loss": round(float(loss_acc.item()), 5),
                     "unw_nll": round(unw_acc, 5),
-                    "grad_norm": round(grad_norm, 4),
+                    "grad_norm": round(grad_norm, 4) if step_ok else None,
+                    "fp16_scale": fp16_scale,
+                    "fp16_skips": fp16_skipped_steps,
                     "lr": round(lr_now, 6),
                     "elapsed_s": round(elapsed, 1),
                 }
                 log_f.write(json.dumps(rec) + "\n")
                 print(
                     f"step {step:5d}/{steps} | loss={rec['loss']:.4f} | unw_nll={rec['unw_nll']:.4f} | "
-                    f"gn={rec['grad_norm']:.3f} | lr={rec['lr']:.5f} | {rec['elapsed_s']:.0f}s",
+                    f"gn={grad_norm:.3f} | lr={rec['lr']:.5f} | skips={fp16_skipped_steps} | {rec['elapsed_s']:.0f}s",
                     flush=True,
                 )
 
@@ -526,32 +618,40 @@ def main():
                     for k, v in ema.items():
                         sd_export[k] = v.detach().cpu()
                 save_hf_checkpoint(net, sd_export, tok_path, args.out / f"ck_{pct:03d}")
+                del sd_export
                 if pct == 100 and args.save_raw_ck100:
                     sd_raw = {k: v.detach().cpu() for k, v in net.state_dict().items()}
                     save_hf_checkpoint(net, sd_raw, tok_path, args.out / "ck_100_raw")
+                    del sd_raw
                 gc.collect()
 
             now = time.monotonic()
-            if now - last_save >= 600.0 and step < run_steps:
-                save_snapshot(resume_file, step, elapsed_prev + (now - t0), net, ema, opt)
+            if step < steps and (now - last_save >= 600.0 or step == run_steps):
+                save_snapshot(
+                    resume_file, step, elapsed_prev + (now - t0), net, ema, opt, recipe_id=recipe_id,
+                    scaler={"scale": fp16_scale, "growth": fp16_growth_tracker, "skips": fp16_skipped_steps},
+                )
                 last_save = now
-
-    if run_steps == steps and resume_file.is_file():
-        resume_file.unlink(missing_ok=True)
 
     elapsed_total = elapsed_prev + (time.monotonic() - t0)
     summary = {
         "preset": args.preset,
         "steps": run_steps,
         "tokens": run_steps * args.batch * SEQ_LEN,
-        "distinct_rows": distinct_rows,
-        "filas_repetidas": filas_repetidas,
-        "horas_gpu": round(elapsed_total / 3600.0, 4),
+        "completed": run_steps == steps,
+        "distinct_rows": min(distinct_rows, run_steps * args.batch),
+        "filas_repetidas": max(0, run_steps * args.batch - distinct_rows),
+        "fp16_skips": fp16_skipped_steps,
+        "horas_gpu": round(elapsed_total / 3600.0, 4) if device == "cuda" else 0.0,
         "tokens_por_s": round((run_steps * args.batch * SEQ_LEN) / max(elapsed_total, 1e-6), 1),
         "vram_max_gb": round(torch.cuda.max_memory_allocated() / (1 << 30), 2) if device == "cuda" else 0.0,
         "budget": budget,
     }
-    (args.out / "resumen.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    summary_file = "resumen.json" if run_steps == steps else "progreso.json"
+    (args.out / summary_file).write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    if run_steps == steps:
+        resume_file.unlink(missing_ok=True)
+        (args.out / "progreso.json").unlink(missing_ok=True)
     print("DONE:", json.dumps(summary, indent=2), flush=True)
 
 

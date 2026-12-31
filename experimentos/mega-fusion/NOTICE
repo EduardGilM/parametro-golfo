@@ -49,3 +49,11 @@ https://github.com/cervanteslabs/parametro-golfo (Apache-2.0) and open research:
 
 11. Memory Mosaics (PR #237; Hu et al., arXiv:2405.06394):
     Shifted last KV head `K_{s-1}` with strict `<eos>` boundary reset.
+
+12. Baciyelmo (PR #253/#254, fj-blanco, commit 216065a9d0a6, Apache-2.0):
+    Six causal odds levels for the memory gate, adapted with a reset at each
+    document boundary. The prefix update changes no model parameters.
+
+13. moe128g-ns5-memoria (PR #255, Neorichi):
+    Five-cut calibration recipe with 250 Adam steps and 2,050 training rows,
+    combining NS-5 with the memory of pablosanchezcontento-afk (#246).

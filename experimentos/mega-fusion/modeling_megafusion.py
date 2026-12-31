@@ -36,6 +36,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 from transformers import PretrainedConfig, PreTrainedModel
 from transformers.modeling_outputs import CausalLMOutput
 
@@ -581,6 +582,60 @@ def _grouped_mm_available(x: torch.Tensor) -> bool:
             or (torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16)
         )
     )
+
+
+def _eval_experts(
+    x: torch.Tensor,
+    flat_idx: torch.Tensor,
+    loads: torch.Tensor,
+    top_w: torch.Tensor,
+    up: torch.Tensor,
+    down: torch.Tensor,
+    spline: torch.Tensor,
+) -> torch.Tensor:
+    """Run FP32 GEMMs on fixed-size groups of assignments to the same expert.
+
+    Gathering a whole pair of expert matrices per assignment costs 31.5 GB
+    for just one layer at B=8, T=1000, K=6, D=512, H=160. Pad only the last
+    group of each expert. The group size and the reduction over K are fixed
+    independently of adjacent tokens, batch composition and expert load.
+    """
+    rows = 64
+    counts = loads.long()
+    groups = (counts + rows - 1) // rows
+    experts = torch.arange(len(loads), device=x.device).repeat_interleave(groups)
+    padding = groups * rows - counts
+    offset = padding.cumsum(0) - padding
+    order = flat_idx.argsort(stable=True)
+    packed_pos = torch.arange(order.numel(), device=x.device) + offset[flat_idx[order]]
+    # Invert the permutation once. Each token/bank keeps its own K weights.
+    dest = torch.empty_like(order).scatter_(0, order, packed_pos)
+    inputs = x.float().new_zeros(experts.numel() * rows, x.size(-1))
+    inputs.index_copy_(0, dest, x.float().repeat_interleave(top_w.size(1), dim=0))
+    mid = torch.bmm(inputs.view(-1, rows, x.size(-1)), up.index_select(0, experts).float().mT)
+    mid = apply_spline_kan7(mid, spline)
+    out = torch.bmm(mid, down.index_select(0, experts).float().mT)
+    out = out.flatten(0, 1).index_select(0, dest).view(*top_w.shape, x.size(-1))
+    return (out * top_w.float().unsqueeze(-1)).sum(1).to(x.dtype)
+
+
+def _prefix_attention(q, k, v, mask):
+    """Keep the document mask and physically omit later key/value blocks.
+
+    An arbitrary SDPA mask alone does not ensure the backend skips the upper
+    triangle. Limit each query block to its prefix and count the full products
+    of the resulting rectangles, including the masked part of diagonal blocks.
+    """
+    block = 128
+    t = q.size(-2)
+    parts = []
+    for start in range(0, t, block):
+        end = min(start + block, t)
+        parts.append(F.scaled_dot_product_attention(
+            q[..., start:end, :], k[..., :end, :], v[..., :end, :],
+            attn_mask=mask[..., start:end, :end],
+        ))
+    return torch.cat(parts, dim=-2) if len(parts) > 1 else parts[0]
 
 
 @torch.no_grad()
@@ -1304,7 +1359,7 @@ class MegaFusionBlock(nn.Module):
             a = (attn_logits.softmax(dim=-1) @ v_full.float()).to(q.dtype)
         else:
             if attn_mask is not None:
-                a = F.scaled_dot_product_attention(q, k_full, v_full, attn_mask=attn_mask)
+                a = _prefix_attention(q, k_full, v_full, attn_mask)
             else:
                 a = F.scaled_dot_product_attention(q, k_full, v_full, is_causal=True)
 
@@ -1323,7 +1378,7 @@ class MegaFusionBlock(nn.Module):
         if not self.moe_radial_gain:
             return rms_norm(out) if self.moe_latent_up_norm else out
         log_rho = (out.float().square().mean(-1, keepdim=True) + 1e-6).sqrt().log()
-        if self.training:
+        if self.training and torch.is_grad_enabled():
             self._rad_sum.add_(log_rho.detach().reshape(-1, self.moe_subspaces).sum(0))
             self._rad_count.add_(out.size(0))
         lam = 0.5 * self.rad_b.float().tanh()
@@ -1388,7 +1443,7 @@ class MegaFusionBlock(nn.Module):
             vals, idx = sel_scores.topk(kp1, dim=-1)
             top_idx_local = idx[:, :k_bank]
             raw_sig = s_sig.gather(-1, top_idx_local)
-            if self.training and kp1 > k_bank:
+            if self.training and torch.is_grad_enabled() and kp1 > k_bank:
                 sig_det = s_sig.detach().view(n_tok, s, e_bank)
                 alpha_det = vals[:, k_bank].detach().view(n_tok, s)
                 w_det = None
@@ -1450,13 +1505,9 @@ class MegaFusionBlock(nn.Module):
             out = (unsorted * flat_w[:, None]).view(n_tok * s, k_bank, self.routed_dim).sum(dim=1)
         else:
             if not self.training:
-                # Token-independent deterministic gather-einsum (0 cross-token / cross-batch drift!)
-                w_u_sel = self.w_up[top_idx_global]    # [N*S, k_bank, H, R]
-                w_d_sel = self.w_down[top_idx_global]  # [N*S, k_bank, R, H]
-                h_mid = torch.einsum("nr,nkhr->nkh", routed_in.float(), w_u_sel.float())
-                h_mid = apply_spline_kan7(h_mid, self.moe_spline_coeff)
-                y_sel = torch.einsum("nkh,nkrh->nkr", h_mid, w_d_sel.float())
-                out = (y_sel * top_w.float().unsqueeze(-1)).sum(dim=1).to(x.dtype)
+                out = _eval_experts(
+                    routed_in, flat_idx, load_i32, top_w, self.w_up, self.w_down, self.moe_spline_coeff
+                )
             elif routed_in.device.type == "meta":
                 # Exact matmul-FLOPs-equivalent batched path for zero-RAM meta FlopCounterMode
                 h_mid = apply_spline_kan7(
@@ -1468,18 +1519,22 @@ class MegaFusionBlock(nn.Module):
                 )
                 out = (F.linear(h_mid, self.w_down[0]) * top_w_dt.unsqueeze(-1)).sum(dim=1)
             else:
-                # Exact matmul accounting fallback for FlopCounterMode / CPU training
-                out_acc = torch.zeros_like(routed_in)
-                for ei in range(self.moe_experts):
-                    mask_e = flat_idx == ei
-                    if mask_e.any():
-                        pos_e = mask_e.nonzero(as_tuple=False).squeeze(-1)
-                        src_e = pos_e // k_bank
-                        x_e = routed_in.index_select(0, src_e)
-                        h_e = apply_spline_kan7(F.linear(x_e, self.w_up[ei]), self.moe_spline_coeff)
-                        y_e = F.linear(h_e, self.w_down[ei]) * flat_w.index_select(0, pos_e).unsqueeze(-1)
-                        out_acc.index_add_(0, src_e, y_e)
-                out = out_acc
+                # One counts transfer per layer. Unbind once to avoid allocating
+                # an E x H x R gradient for every individual expert selection.
+                order = flat_idx.argsort()
+                sorted_src = order // k_bank
+                sx = routed_in.index_select(0, sorted_src)
+                counts = load_i32.tolist()
+                def split_linear(inp, weights):
+                    return torch.cat([
+                        F.linear(piece, w)
+                        for piece, w in zip(inp.split(counts, dim=0), weights.unbind(0))
+                        if piece.size(0)
+                    ], dim=0)
+                h_mid = apply_spline_kan7(split_linear(sx, self.w_up), self.moe_spline_coeff)
+                sorted_y = split_linear(h_mid, self.w_down)
+                unsorted = torch.empty_like(sorted_y).index_copy_(0, order, sorted_y)
+                out = (unsorted * flat_w[:, None]).view(n_tok * s, k_bank, self.routed_dim).sum(dim=1)
 
         # LatentMoE++ pre-W_up normalization + radial gain + up-projection
         attnres_key = None
@@ -1599,6 +1654,35 @@ def _ng_find(keys: torch.Tensor, q: torch.Tensor) -> tuple[torch.Tensor, torch.T
     i = torch.searchsorted(keys, q)
     ic = i.clamp(max=keys.numel() - 1)
     return ic, (i < keys.numel()) & (keys[ic] == q)
+
+
+def _ng_prefix_weights(ids, net_logp, network_mass, observed_memory, *, eos=1, bos=0):
+    """Causal memory odds from Baciyelmo (#253, fj-blanco), reset also at EOS.
+
+    For each odds multiplier r, normalize c * P_net + r * A, where A is
+    the sparse count mass and c = 1 - sum(A). At position t the evidence
+    includes only the tokens already visible in ids[:, :t+1]. The six
+    scalar alternatives share one neural forward and one set of tables.
+    """
+    c = network_mass.double().clamp(0, 1).unsqueeze(-1)
+    odds = c.new_tensor([0, 1, 2, 4, 8, 16])
+    log_prior = c.new_tensor([0.1, 0.5, 0.1, 0.1, 0.1, 0.1]).log()
+    den = (c + (1 - c) * odds).clamp_min(1e-100)
+    a = torch.where(odds == 0, 1.0, c / den)
+    b = odds / den
+
+    # Evidence for ids[t] is its probability under the prediction at t-1.
+    seen = ids[:, 1:]
+    pn = net_logp[:, :-1].gather(-1, seen.unsqueeze(-1)).double().exp()
+    likelihood = a[:, :-1] * pn + b[:, :-1] * observed_memory.double().unsqueeze(-1)
+    ll = likelihood.clamp_min(1e-100).log()
+    rel = (ll - ll[..., 1:2]) * ((seen != bos) & (seen != eos)).unsqueeze(-1)
+    history = F.pad(rel.cumsum(1), (0, 0, 1, 0))
+    pos = torch.arange(ids.size(1), device=ids.device)
+    reset = torch.where(ids == eos, pos, 0).cummax(dim=1).values
+    history = history - history.gather(1, reset.unsqueeze(-1).expand_as(history))
+    weights = (history + log_prior).softmax(-1)
+    return (weights * a).sum(-1).float(), (weights * b).sum(-1).float()
 
 
 def _build_log_dist_buckets(max_len: int, num_buckets: int) -> torch.Tensor:
@@ -1898,6 +1982,16 @@ class MegaFusionForCausalLM(PreTrainedModel):
                 layer._qb_pending.clear()
 
     @torch.no_grad()
+    def discard_router_stats(self):
+        """A dry run or overflowing step must not bias the next real update."""
+        for layer in self.layers:
+            layer._qb_pending.clear()
+            layer._qb_buf.clear()
+            if layer.moe_radial_gain:
+                layer._rad_sum.zero_()
+                layer._rad_count.zero_()
+
+    @torch.no_grad()
     def update_router_state(self, bal_loads_acc: list[torch.Tensor] | None, gamma: float):
         """Update router biases (Quantile Balancing OR Wave-7 sign balancing) & radial gain EMA."""
         self.collect_quantiles()
@@ -2116,6 +2210,7 @@ class MegaFusionForCausalLM(PreTrainedModel):
         mome_drop: torch.Tensor | float = 0.0,
         use_grouped_mm: bool = True,
         rep_row_mask: torch.Tensor | None = None,
+        grad_checkpoint: bool = False,
     ):
         c = self.config
         b, t = ids.shape
@@ -2243,24 +2338,49 @@ class MegaFusionForCausalLM(PreTrainedModel):
                 elif idx_l >= c.num_hidden_layers - c.value_embeds:
                     ve_in = ve_vecs[c.num_hidden_layers - 1 - idx_l]
 
-            h, v0, bl, b_load, key = layer(
-                h,
-                start,
-                ids,
-                cos,
-                sin,
-                v0,
-                ve_in,
-                bigram_tables,
-                attn_mask,
-                doc,
-                tok_bal_w,
-                resid_drop,
-                routed_drop,
-                mome_drop,
-                use_grouped_mm,
-                rep_row_mask=rep_row_mask,
-            )
+            if grad_checkpoint and self.training and torch.is_grad_enabled():
+                # Reentrant checkpointing runs the first pass under no_grad.
+                # Only the replay records quantiles and radial statistics.
+                h, v0, bl, b_load, key = checkpoint(
+                    layer,
+                    h,
+                    start,
+                    ids,
+                    cos,
+                    sin,
+                    v0,
+                    ve_in,
+                    bigram_tables,
+                    attn_mask,
+                    doc,
+                    tok_bal_w,
+                    resid_drop,
+                    routed_drop,
+                    mome_drop,
+                    use_grouped_mm,
+                    rep_row_mask,
+                    use_reentrant=True,
+                    preserve_rng_state=ids.device.type != "meta",
+                )
+            else:
+                h, v0, bl, b_load, key = layer(
+                    h,
+                    start,
+                    ids,
+                    cos,
+                    sin,
+                    v0,
+                    ve_in,
+                    bigram_tables,
+                    attn_mask,
+                    doc,
+                    tok_bal_w,
+                    resid_drop,
+                    routed_drop,
+                    mome_drop,
+                    use_grouped_mm,
+                    rep_row_mask=rep_row_mask,
+                )
             balance = balance + bl
             bal_loads.append(b_load)
 
@@ -2409,6 +2529,7 @@ class MegaFusionForCausalLM(PreTrainedModel):
         mome_drop: torch.Tensor | float = 0.0,
         use_grouped_mm: bool = True,
         rep_row_mask: torch.Tensor | None = None,
+        grad_checkpoint: bool = False,
     ):
         out_pkg, balance, bal_loads = self.distributions(
             ids,
@@ -2421,6 +2542,7 @@ class MegaFusionForCausalLM(PreTrainedModel):
             mome_drop=mome_drop,
             use_grouped_mm=use_grouped_mm,
             rep_row_mask=rep_row_mask,
+            grad_checkpoint=grad_checkpoint,
         )
         x_gen, _x_final, w_lm, mos_h, w_mos, mos_pi, ptr_w, ptr_null, suf_w_list, cont_toks, mix_probs = out_pkg
 
@@ -2492,11 +2614,15 @@ class MegaFusionForCausalLM(PreTrainedModel):
     def ng_context(self, ids: torch.Tensor):
         t = ids.size(1)
         pos = torch.arange(t, device=ids.device)
+        starts = torch.where(ids == self.config.eos_token_id, pos, 0).cummax(1).values
         res = []
         for o in self.ng_orders:
             h = _ng_hash_ctx(ids, o)
             ic, f = _ng_find(getattr(self, f"ng_ck{o}"), h)
-            f = f & (pos >= o - 1)[None]
+            f = f & (pos - starts >= o - 1)
+            if not getattr(self, f"ng_ck{o}").numel():
+                res.append((h, f, torch.ones_like(h, dtype=torch.float32), torch.zeros_like(h, dtype=torch.float32)))
+                continue
             B = torch.where(f, getattr(self, f"ng_cb{o}")[ic], 0).float()
             S = torch.where(f, getattr(self, f"ng_cs{o}")[ic], 0).float()
             f = f & (S > 0)
@@ -2506,6 +2632,9 @@ class MegaFusionForCausalLM(PreTrainedModel):
     def ng_target(self, ctxs, y: torch.Tensor) -> torch.Tensor:
         out = []
         for o, (h, f, B, _S) in zip(self.ng_orders, ctxs):
+            if not getattr(self, f"ng_pk{o}").numel():
+                out.append(torch.zeros_like(B))
+                continue
             q = h | (y.to(torch.int64) & _NG_LOW)
             ip, fp = _ng_find(getattr(self, f"ng_pk{o}"), q)
             pa = torch.where(f & fp, getattr(self, f"ng_pa{o}")[ip], 0).float()
@@ -2537,7 +2666,13 @@ class MegaFusionForCausalLM(PreTrainedModel):
         coef = w[..., 0]
         for i, (_h, _f, B, S) in enumerate(ctxs):
             coef = coef + w[..., 1 + i] * (1.0 - S / B)
-        out = p * coef[..., None]
+        # Look up only the already-observed coordinates for the update.
+        prefix_ctx = [tuple(x[:, :-1] for x in ctx) for ctx in ctxs]
+        observed = (w[:, :-1, 1:] * self.ng_target(prefix_ctx, ids[:, 1:])).sum(-1)
+        net_scale, count_scale = _ng_prefix_weights(
+            ids, logp, coef, observed, eos=self.config.eos_token_id, bos=self.config.bos_token_id
+        )
+        out = p * net_scale[..., None]
         flat = out.view(b * t, v_size)
         for i, (o, (h, f, B, _S)) in enumerate(zip(self.ng_orders, ctxs)):
             pk, pa = getattr(self, f"ng_pk{o}"), getattr(self, f"ng_pa{o}")
@@ -2551,7 +2686,7 @@ class MegaFusionForCausalLM(PreTrainedModel):
             start = torch.repeat_interleave(torch.cumsum(n, 0) - n, n)
             idx = lo.flatten()[rows] + (torch.arange(tot, device=ids.device) - start)
             tok = pk[idx] & _NG_LOW
-            val = pa[idx].float() * (w[..., 1 + i] / B).flatten()[rows]
+            val = pa[idx].float() * (count_scale * w[..., 1 + i] / B).flatten()[rows]
             flat.index_put_((rows, tok), val, accumulate=True)
         return out.clamp_min(1e-30).log()
 
@@ -2586,7 +2721,7 @@ class MegaFusionForCausalLM(PreTrainedModel):
         logprobs = logprobs - logprobs.logsumexp(dim=-1, keepdim=True)
         return logprobs, x_final, mix_probs
 
-    def forward(self, input_ids: torch.Tensor, labels: torch.Tensor | None = None, **_):
+    def _predict(self, input_ids: torch.Tensor) -> torch.Tensor:
         logprobs, x_final, mix_probs = self.forward_with_state(input_ids)
         if self.ng_orders:
             hs = (
@@ -2596,6 +2731,24 @@ class MegaFusionForCausalLM(PreTrainedModel):
             )
             logprobs = self._ngram_mix(input_ids, logprobs.float(), hs)
             logprobs = logprobs - logprobs.logsumexp(dim=-1, keepdim=True)
+        return logprobs
+
+    def forward(self, input_ids: torch.Tensor, labels: torch.Tensor | None = None, **_):
+        length = input_ids.size(1)
+        window = self.config.max_position_embeddings
+        if not 0 < length <= window:
+            raise ValueError(f"Expected 1..{window} input tokens, got {length}")
+        if self.training:
+            logprobs = self._predict(input_ids)
+        else:
+            # Keep GEMM/reduction shapes fixed, including for a short last
+            # window. Otherwise FP32 roundoff can affect close top-k ties.
+            rows = []
+            for row in input_ids.split(1):
+                if length < window:
+                    row = F.pad(row, (0, window - length), value=self.config.eos_token_id)
+                rows.append(self._predict(row.contiguous())[:, :length])
+            logprobs = rows[0] if len(rows) == 1 else torch.cat(rows, dim=0)
         loss = None
         if labels is not None:
             loss = F.nll_loss(
