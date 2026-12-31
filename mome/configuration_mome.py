@@ -11,6 +11,7 @@ PRESETS = (
     "mome_super_dense_ablation",
     "mome_ultra",
     "mome_ultra_nomome",
+    "mome_ultra_v2",
 )
 
 
@@ -60,6 +61,16 @@ class MoMEGolfoConfig(PretrainedConfig):
         moe_shared_dim=None,
         moe_aux_loss_coef=None,
         moe_bias_lr=None,
+        use_mome_shared_slot=None,
+        use_dual_bigram=None,
+        use_trigram_mome=False,
+        use_mome_kv=None,
+        use_rosa=None,
+        use_adaptive_head=None,
+        use_shared_spline=None,
+        use_smear_gate=None,
+        use_resid_lambdas=None,
+        xsa_mode="off",
         **kwargs,
     ):
         if preset not in PRESETS:
@@ -74,6 +85,7 @@ class MoMEGolfoConfig(PretrainedConfig):
         )
         super().__init__(bos_token_id=bos_token_id, eos_token_id=eos_token_id, **kwargs)
         self.preset = preset
+        v2 = preset == "mome_ultra_v2"
         ultra = preset.startswith("mome_ultra")
         modern = preset.startswith(("mome_super", "mome_ultra"))
         memory = preset not in ("baseline_ref", "mome_super_dense_ablation", "mome_ultra_nomome")
@@ -97,14 +109,36 @@ class MoMEGolfoConfig(PretrainedConfig):
         self.use_bigram_mome = default(use_bigram_mome, modern and memory)
         self.mome_layers = list(default(mome_layers, range(1, n, 2))) if self.use_mome else []
         default_bigram_layers = range(0, n, 2) if ultra else range(2, n, 2)
-        self.bigram_layers = list(default(bigram_layers, default_bigram_layers)) if self.use_bigram_mome else []
+        self.bigram_layers = (
+            list(default(bigram_layers, default_bigram_layers)) if self.use_bigram_mome else []
+        )
         self.mome_slots = default(mome_slots, 24 if modern else 12)
         self.mome_topk = mome_topk
         self.bigram_buckets = default(bigram_buckets, (12 if ultra else 6) * vocab_size)
+        self.trigram_layers = [
+            i for i in self.bigram_layers if use_trigram_mome and i % 2 == 0 and 2 * i >= n
+        ]
+        self.trigram_slots = 6
+        self.trigram_buckets = max(2, self.bigram_buckets // 2)
         self.bigram_slots = bigram_slots
         self.bigram_topk = bigram_topk
         self.memory_init = memory_init
-        self.use_pointer_head = default(use_pointer_head, modern and preset != "mome_super_noptr")
+        self.use_mome_shared_slot = default(use_mome_shared_slot, v2)
+        self.use_dual_bigram = default(use_dual_bigram, v2)
+        self.use_trigram_mome = use_trigram_mome
+        self.use_mome_kv = default(use_mome_kv, v2)
+        self.use_rosa = default(use_rosa, v2)
+        self.use_shared_spline = default(use_shared_spline, v2)
+        self.use_smear_gate = default(use_smear_gate, v2)
+        self.use_resid_lambdas = default(use_resid_lambdas, v2)
+        if xsa_mode not in ("off", "bigram_only", "all"):
+            raise ValueError(f"Unknown XSA mode {xsa_mode}")
+        self.xsa_mode = xsa_mode
+        adaptive = default(use_adaptive_head, v2)
+        self.use_pointer_head = default(
+            use_pointer_head, adaptive or (modern and preset != "mome_super_noptr")
+        )
+        self.use_adaptive_head = self.use_pointer_head and adaptive
         self.pointer_heads = default(pointer_heads, 4 if ultra else 1)
         self.pointer_dim = default(pointer_dim, 32 if ultra else 64)
         self.use_suffix_copy = default(use_suffix_copy, ultra)

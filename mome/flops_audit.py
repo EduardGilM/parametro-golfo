@@ -3,7 +3,7 @@
 Count forward and backward GEMMs with math SDPA. Deduct only the upper
 triangle of transformer attention, retaining the full pointer score matrix.
 No discount for document boundaries. Add manually implemented convolution,
-one lexical hash per token, and optimizer work. Like the reference convention,
+16 operations per lexical hash, and optimizer work. Like the reference convention,
 softmax, loss, norms, indexing and other model elementwise work are excluded.
 """
 
@@ -28,7 +28,9 @@ def count_model_params(model):
         if isinstance(module, MoMEValueBlock):
             routers += sum(p.numel() for sub in (module.router, module.value_gate) for p in sub.parameters())
             # Count K reads per KV head and per use even if indices coincide.
-            active += module.heads * module.topk * model.config.head_dim
+            active += (
+                module.heads * (module.topk + getattr(module, "shared_slot", False)) * model.config.head_dim
+            )
         elif isinstance(module, SparseMoEReLU2):
             moe_total += module.w1.numel() + module.w2.numel()
             moe_active += module.topk * 2 * module.expert_dim * model.config.hidden_size
@@ -79,14 +81,16 @@ def audit_flops(model, steps, batch, seq_len=1000, opt=None, device="cpu"):
     )
     q_width = cfg.num_attention_heads * cfg.head_dim
     attn = 12 * q_width * cfg.num_hidden_layers * seq_len**2
-    pointer = 6 * (cfg.pointer_heads * cfg.pointer_dim) * seq_len**2 if cfg.use_pointer_head else 0
+    heads = 6 if cfg.use_adaptive_head else cfg.pointer_heads
+    pointer = 6 * heads * cfg.pointer_dim * seq_len**2 if cfg.use_pointer_head else 0
     expected = matrices * 6 * seq_len + attn + pointer
     if measured != expected:
         raise RuntimeError(f"FlopCounterMode counted {measured} FLOPs per row, expected {expected}")
     upper = 6 * q_width * cfg.num_hidden_layers * seq_len * (seq_len - 1)
     causal = (measured - upper) * steps * batch
     conv = 6 * tokens * sum(p.numel() for n, p in model.named_parameters() if ".canon." in n)
-    hashing = 16 * tokens if cfg.bigram_layers else 0
+    hashes = (1 + cfg.use_dual_bigram) if cfg.bigram_layers else 0
+    hashing = 16 * tokens * (hashes + bool(cfg.trigram_layers))
     optimizer = opt.total_flops(steps)
     extended = causal + conv + hashing + optimizer
     six_nd = 6 * params["active_per_token"] * tokens

@@ -5,11 +5,13 @@ import hashlib
 import json
 import math
 import time
+from functools import partial
 from pathlib import Path
 
 import numpy as np
 import torch
 
+from . import modeling_mome
 from .configuration_mome import PRESETS, MoMEGolfoConfig
 from .data import CTX, DATASET, MAX_ROWS, REVISION, ROOT, SHARD, TOKENIZER, load_rows
 from .flops_audit import MINIGOLFO_CAP, audit_flops
@@ -34,6 +36,16 @@ def parse_args(argv=None):
     ap.add_argument("--cuts", default="10,25,50,75,100")
     ap.add_argument("--save-every", type=int, default=250, help="Additional resume interval, 0 disables")
     ap.add_argument("--lr-schedule", choices=("wsd", "cosine"))
+    ap.add_argument("--fast-moe", choices=("off", "bmm", "grouped"), default="off")
+    ap.add_argument("--xsa-mode", choices=("off", "bigram_only", "all"), default="off")
+    ap.add_argument("--optimizer", choices=("muon", "normuon"), default="muon")
+    ap.add_argument("--emb-lr", type=float)
+    ap.add_argument("--emb-beta2", type=float, default=0.95)
+    ap.add_argument("--use-ademamix", action=argparse.BooleanOptionalAction, default=False)
+    ap.add_argument("--warmdown-frac", type=float, default=0.40)
+    ap.add_argument("--min-lr-frac", type=float, default=0.0)
+    ap.add_argument("--swa-steps", type=int, default=0)
+    ap.add_argument("--muon-wd", type=float, default=0.1)
     ap.add_argument("--mome-lr", type=float, default=0.02)
     ap.add_argument("--mome-wd", type=float, default=0.001)
     ap.add_argument("--mome-eps", type=float, default=1e-10)
@@ -61,6 +73,15 @@ def parse_args(argv=None):
         ap.add_argument("--" + name, type=float)
     for name in (
         "mome",
+        "mome-shared-slot",
+        "dual-bigram",
+        "trigram-mome",
+        "mome-kv",
+        "rosa",
+        "adaptive-head",
+        "shared-spline",
+        "smear-gate",
+        "resid-lambdas",
         "pointer",
         "suffix-copy",
         "bigram-mome",
@@ -86,16 +107,39 @@ def parse_args(argv=None):
         args.salida = ROOT / "resultados/mome" / f"{args.preset}-s{args.semilla}-r{args.max_rows}"
     if args.lr_schedule is None:
         args.lr_schedule = "wsd" if args.preset.startswith(("mome_super", "mome_ultra")) else "cosine"
+    if args.optimizer == "muon" and (args.use_ademamix or args.swa_steps):
+        ap.error("AdEMAMix and Tail-SWA require --optimizer normuon")
+    if args.optimizer == "normuon" and (args.ema_decay or args.ns_iters not in (3, 4, 5)):
+        ap.error("NorMuon uses Tail-SWA instead of EMA and requires --ns-iters 3, 4 or 5")
+    if not 0 <= args.warmdown_frac <= 0.98 or not 0 <= args.min_lr_frac <= 1:
+        ap.error("Expected warmdown in [0, 0.98] and LR floor in [0, 1]")
+    if args.lr_schedule != "wsd" and custom_wsd(args):
+        ap.error("Warmdown and LR floor require --lr-schedule wsd")
     return args
+
+
+def custom_wsd(args):
+    return args.warmdown_frac != 0.40 or args.min_lr_frac != 0.0
+
+
+def schedule_factor(args, step, steps):
+    # The legacy schedule divides by the full decay span. Keep its final
+    # nonzero step unless the caller opts into the configurable schedule.
+    if args.lr_schedule == "wsd" and (args.optimizer == "normuon" or custom_wsd(args)):
+        from .research.optim_variants import wsd_factor
+
+        return wsd_factor(step, steps, warmdown_frac=args.warmdown_frac, min_lr_frac=args.min_lr_frac)
+    return lr_factor(step, steps, args.lr_schedule)
 
 
 def model_config(args):
     opts = {
         k: v
         for k, v in vars(args).items()
-        if k.startswith("use_")
+        if (k.startswith("use_") and k != "use_ademamix")
         or k
         in (
+            "xsa_mode",
             "mome_slots",
             "mome_topk",
             "bigram_slots",
@@ -123,6 +167,12 @@ def run_recipe(args):
         for p in Path(__file__).parent.glob("*.py")
         if p.name not in ("modal_app.py", "test_mome.py")
     }
+    for filename, enabled in (
+        ("research/fast_moe.py", args.fast_moe != "off"),
+        ("research/optim_variants.py", args.optimizer == "normuon" or custom_wsd(args)),
+    ):
+        if enabled:
+            hashes[filename] = hashlib.sha256((Path(__file__).parent / filename).read_bytes()).hexdigest()
     options = {k: v for k, v in vars(args).items() if k not in ("salida", "data_dir", "tokenizer")}
     return {
         "options": options,
@@ -135,11 +185,74 @@ def run_recipe(args):
     }
 
 
+def install_fast_paths(model, *, grouped):
+    """Use training kernels without changing other models in this process."""
+    from torch.utils.checkpoint import checkpoint
+
+    from .research import fast_moe
+
+    original = modeling_mome._compute_suffix_probs
+    try:
+        fast_moe.install_fast_paths(model, grouped=grouped)
+    finally:
+        modeling_mome._compute_suffix_probs = original
+    for module in model.modules():
+        if isinstance(module, modeling_mome.CausalCopyPointerHead):
+            module.suffix_probs = fast_moe.fast_suffix_probs
+        elif isinstance(module, modeling_mome.SharedSlotReader):
+            # Keep shared-slot indexing in the model. Recompute just the gather
+            # and reduction, with no second pass through the routing matrices.
+            module.mix = partial(checkpoint, module.mix, use_reentrant=False, preserve_rng_state=False)
+    return model
+
+
+def make_optimizer(model, args, steps):
+    options = {
+        "mome_lr": args.mome_lr,
+        "mome_wd": args.mome_wd,
+        "mome_eps": args.mome_eps,
+        "muon_lr": args.muon_lr,
+        "ns_iters": args.ns_iters,
+        "emb_beta2": args.emb_beta2,
+    }
+    if args.optimizer == "normuon":
+        from .research.optim_variants import NorMuonPolarExpress
+
+        router_lr = 0.005 if args.adam_lr is None else args.adam_lr
+        return NorMuonPolarExpress(
+            model,
+            total_steps=steps,
+            weight_decay=args.muon_wd,
+            router_lr=router_lr,
+            emb_lr=router_lr if args.emb_lr is None else args.emb_lr,
+            use_ademamix=args.use_ademamix,
+            warmdown_frac=args.warmdown_frac,
+            min_lr_frac=args.min_lr_frac,
+            swa_steps=args.swa_steps,
+            **options,
+        )
+    return MoMEOptimizer(
+        model,
+        adam_lr=args.adam_lr,
+        ema_decay=args.ema_decay,
+        emb_lr=args.emb_lr,
+        muon_wd=args.muon_wd,
+        **options,
+    )
+
+
 def budget(model, optimizer, args):
     requested = args.max_rows // args.batch
     kw = {"batch": args.batch, "device": args.device, "opt": optimizer}
     report = audit_flops(model, requested, **kw)
-    steps = min(requested, MINIGOLFO_CAP // (report["flops_reported"] // requested))
+    # Tail-SWA has a fixed cost at the end of the run, including after a cut.
+    tail = report["breakdown"]["optimizer_details"].get("tail_swa", 0)
+    per_step = (report["flops_extended_causal"] - tail) // requested
+    steps = min(
+        requested,
+        (MINIGOLFO_CAP - tail) // per_step,
+        MINIGOLFO_CAP // (report["flops_6nd_active"] // requested),
+    )
     if not model.config.modern:
         # Keep the reference control on exactly the same prefix as stock baseline_mome.
         # 3,636 full batches at 128, established by the full-length audit.
@@ -148,6 +261,8 @@ def budget(model, optimizer, args):
         raise ValueError("A single batch exceeds the FLOPs cap")
     if steps < requested:
         full = report
+        if args.optimizer == "normuon":
+            kw["opt"] = make_optimizer(model, args, steps)
         report = audit_flops(model, steps, **kw)
         report["requested_comparison"] = full
         print(f"Strict matched budget: {steps} steps instead of {requested}", flush=True)
@@ -186,25 +301,21 @@ def train(args):
         torch.set_float32_matmul_precision("high")
     torch.manual_seed(args.semilla)
     model = MoMEGolfoForCausalLM(model_config(args)).to(args.device).train()
-    opt = MoMEOptimizer(
-        model,
-        mome_lr=args.mome_lr,
-        mome_wd=args.mome_wd,
-        mome_eps=args.mome_eps,
-        muon_lr=args.muon_lr,
-        ns_iters=args.ns_iters,
-        adam_lr=args.adam_lr,
-        ema_decay=args.ema_decay,
-    )
+    requested = args.max_rows // args.batch
+    opt = make_optimizer(model, args, requested)
     recipe = run_recipe(args)
     audit = budget(model, opt, args)
     steps = audit["steps"]
+    if args.optimizer == "normuon" and steps != requested:
+        opt = make_optimizer(model, args, steps)
     resume = out / "resume.pt"
     start, elapsed, peak = restore(resume, recipe, steps, model, opt)
     write_json(out / "flops_audit.json", audit)
     if start == steps and (out / "resumen.json").exists():
         return json.loads((out / "resumen.json").read_text())
     rows = load_rows(args.data_dir, steps * args.batch)
+    if args.fast_moe != "off":
+        install_fast_paths(model, grouped=args.fast_moe == "grouped")
     forward = torch.compile(model) if cuda and not args.no_compile else model
     cuts = [(max(1, round(steps * pct / 100)), pct) for pct in args.cuts]
     log_path = out / "log.jsonl"
@@ -218,7 +329,7 @@ def train(args):
         for i in range(start, steps):
             batch = torch.from_numpy(rows[i * args.batch : (i + 1) * args.batch].astype(np.int64))
             batch = batch.to(args.device)
-            factor = lr_factor(i, steps, args.lr_schedule)
+            factor = schedule_factor(args, i, steps)
             opt.zero_grad()
             for chunk in batch.split(args.microbatch):
                 with torch.autocast(device_type=args.device, dtype=torch.bfloat16, enabled=cuda):

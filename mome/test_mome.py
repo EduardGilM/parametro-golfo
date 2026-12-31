@@ -1,5 +1,6 @@
 """Offline CPU checks. Run with python -m unittest mome.test_mome -v."""
 
+import copy
 import json
 import subprocess
 import sys
@@ -19,7 +20,7 @@ from baseline.model import GPT
 from mome import train
 from mome.configuration_mome import PRESETS, MoMEGolfoConfig
 from mome.data import ROOT, TOKENIZER, load_rows
-from mome.flops_audit import MINIGOLFO_CAP, count_model_params
+from mome.flops_audit import MINIGOLFO_CAP, audit_flops, count_model_params
 from mome.modeling_mome import (
     MoMEGolfoForCausalLM,
     _moe_bmm_dispatch,
@@ -100,7 +101,7 @@ class TestMoME(unittest.TestCase):
                     if is_memory(name):
                         self.assertTrue((p.grad == 0).any())
                         self.assertLessEqual(p.abs().max().item(), (3 / 32) ** 0.5)
-                    if (".mome.router." in name or ".bigram.router." in name or "value_gate." in name):
+                    if ".mome.router." in name or ".bigram.router." in name or "value_gate." in name:
                         self.assertFalse(p.any(), name)
                 opt = MoMEOptimizer(m, ema_decay=0.9)
                 opt.step()
@@ -158,6 +159,118 @@ class TestMoME(unittest.TestCase):
                         torch.testing.assert_close(m(ids).logits[:1, :8], logits, atol=1e-5, rtol=0)
                 self.assertTrue(m(x, attention_mask=torch.zeros_like(x)).logits.isfinite().all())
 
+    @torch.no_grad()
+    def test_v2_exact_causality_and_eos(self):
+        x = torch.tensor([[1, 3, 4, 3, 4, 3, 1, 6, 7, 6, 7, 6]])
+        for mode in ("off", "bigram_only", "all"):
+            model = MoMEGolfoForCausalLM(small("mome_ultra_v2", use_trigram_mome=True, xsa_mode=mode)).eval()
+            for name, p in model.named_parameters():
+                if any(k in name for k in ("key_mix", "rosa.", "router", "value_gate", "v0_mix")):
+                    p.normal_(std=0.03)
+            logits = model(x).logits
+            torch.testing.assert_close(logits.exp().sum(-1), torch.ones_like(x).float())
+            for cut in (3, 5, 6, 8):
+                changed = x.clone()
+                changed[:, cut:] = 33
+                self.assertTrue(torch.equal(model(changed).logits[:, :cut], logits[:, :cut]))
+            changed = x.clone()
+            changed[:, :6] = 33
+            self.assertTrue(torch.equal(model(changed).logits[:, 6:], logits[:, 6:]))
+            for pad in ((3, 0), (0, 3)):
+                ids = torch.nn.functional.pad(x, pad, value=1)
+                mask = torch.nn.functional.pad(torch.ones_like(x), pad)
+                actual = model(ids, attention_mask=mask).logits
+                torch.testing.assert_close(actual[:, mask[0].bool()], logits, atol=1e-5, rtol=0)
+
+    def test_v2_fast_paths(self):
+        from mome.research import fast_moe
+
+        ref = MoMEGolfoForCausalLM(small("mome_ultra_v2", use_trigram_mome=True)).train()
+        # A ReLU² fallback would appear correct if the spline were still at its prior.
+        with torch.no_grad():
+            for n, p in ref.named_parameters():
+                if "spline.controls" in n or "key_mix" in n or "router." in n:
+                    p.add_(torch.randn_like(p) * 0.02)
+        model = train.install_fast_paths(copy.deepcopy(ref), grouped=False)
+        x = torch.tensor([[1, 3, 4, 3, 4, 3, 4, 5], [2, 2, 1, 5, 2, 5, 2, 5]])
+        targets = x.roll(-1, 1)
+        expected = ref(x, targets=targets)
+        expected.backward()
+        with patch.object(
+            fast_moe, "fast_moe_bmm_dispatch", wraps=fast_moe.fast_moe_bmm_dispatch
+        ) as dispatch:
+            actual = model(x, targets=targets)
+            actual.backward()
+            self.assertEqual(dispatch.call_count, len(model.blocks))
+        torch.testing.assert_close(actual, expected)
+        for (n, p), (other, q) in zip(ref.named_parameters(), model.named_parameters(), strict=True):
+            self.assertEqual(n, other)
+            self.assertIsNotNone(q.grad, n)
+            torch.testing.assert_close(p.grad, q.grad, atol=1e-5, rtol=1e-4, msg=n)
+        model.zero_grad(set_to_none=True)
+        self.assertTrue(audit_flops(model, 1, 2, seq_len=8)["within_minigolfo_cap"])
+
+    def test_v2_toggles_and_audit(self):
+        args = train.parse_args(
+            [
+                "--preset",
+                "mome_ultra_v2",
+                "--moe-shared-dim",
+                "1216",
+                "--no-use-rosa",
+                "--xsa-mode",
+                "bigram_only",
+                "--use-trigram-mome",
+                "--optimizer",
+                "normuon",
+                "--emb-lr",
+                ".01",
+                "--emb-beta2",
+                ".97",
+                "--adam-lr",
+                ".004",
+                "--muon-wd",
+                ".03",
+                "--warmdown-frac",
+                ".2",
+                "--min-lr-frac",
+                ".1",
+            ]
+        )
+        cfg = train.model_config(args)
+        self.assertEqual((cfg.moe_shared_dim, cfg.use_rosa, cfg.xsa_mode), (1216, False, "bigram_only"))
+        self.assertEqual(cfg.trigram_layers, [10, 12, 14, 16])
+        self.assertFalse(hasattr(cfg, "use_ademamix"))
+        self.assertEqual(train.schedule_factor(args, 99, 100), 0.1)
+        m = MoMEGolfoForCausalLM(small("mome_ultra_v2"))
+        opt = train.make_optimizer(m, args, 100)
+        self.assertEqual(opt.wd, 0.03)
+        groups = {g["name"]: g for g in opt.adam.param_groups}
+        self.assertEqual(groups["embedding"]["betas"], (0.9, 0.97))
+        self.assertEqual(groups["embedding"]["lr"], 0.01)
+        self.assertEqual(groups["no_decay"]["lr"], 0.004)
+        fields = (
+            "use_mome_shared_slot",
+            "use_dual_bigram",
+            "use_trigram_mome",
+            "use_mome_kv",
+            "use_rosa",
+            "use_adaptive_head",
+            "use_shared_spline",
+            "use_smear_gate",
+            "use_resid_lambdas",
+        )
+        for field in fields:
+            with self.subTest(field=field):
+                cfg = small("mome_ultra_v2", **{field: not getattr(m.config, field)})
+                model = MoMEGolfoForCausalLM(cfg)
+                report = audit_flops(model, 1, 2, seq_len=8)
+                hashes = 1 + cfg.use_dual_bigram + cfg.use_trigram_mome
+                self.assertEqual(report["breakdown"]["bigram_hash"], 16 * 16 * hashes)
+                readers = 4 + 2 * cfg.use_dual_bigram + cfg.use_trigram_mome
+                reads = readers * cfg.num_key_value_heads * cfg.head_dim * (2 + cfg.use_mome_shared_slot)
+                self.assertEqual(report["params"]["mome_memory_active_per_token"], reads)
+
     def test_boundaries(self):
         pos, valid, allow = layout(self.x, None, 1, True)
         self.assertEqual(pos[0].tolist(), [0, 1, 2, 3, 0, 1, 2, 3])
@@ -197,7 +310,7 @@ class TestMoME(unittest.TestCase):
     def test_lm_eval(self):
         from lm_eval.models.huggingface import HFLM
 
-        for preset in ("mome_super", "mome_ultra"):
+        for preset in ("mome_super", "mome_ultra", "mome_ultra_v2"):
             with self.subTest(preset=preset), tempfile.TemporaryDirectory() as d:
                 model = MoMEGolfoForCausalLM(small(preset, vocab_size=16384, bigram_buckets=512)).eval()
                 export_hf_checkpoint(model, TOKENIZER, d)
@@ -236,7 +349,7 @@ class TestMoME(unittest.TestCase):
 
     def test_resume(self):
         rows = np.random.default_rng(42).integers(0, 128, (4, 1001), dtype=np.uint16)
-        for preset in ("mome_super", "mome_ultra"):
+        for preset in ("mome_super", "mome_ultra", "mome_ultra_v2"):
             with (
                 self.subTest(preset=preset),
                 tempfile.TemporaryDirectory() as d,
@@ -257,8 +370,21 @@ class TestMoME(unittest.TestCase):
                         "1",
                         "--cuts",
                         "50,100",
-                        "--ema-decay",
-                        ".95",
+                        *(
+                            [
+                                "--optimizer",
+                                "normuon",
+                                "--use-ademamix",
+                                "--swa-steps",
+                                "2",
+                                "--min-lr-frac",
+                                ".2",
+                                "--fast-moe",
+                                "bmm",
+                            ]
+                            if preset == "mome_ultra_v2"
+                            else ["--ema-decay", ".95"]
+                        ),
                         "--salida",
                         str(Path(d) / "full"),
                     ]
@@ -267,17 +393,34 @@ class TestMoME(unittest.TestCase):
                 expected = torch.load(args.salida / "resume.pt", weights_only=True)
                 args.salida = Path(d) / "split"
                 with (
-                    patch.object(train, "export_hf_checkpoint", side_effect=[None, RuntimeError("interrupt")]),
+                    patch.object(
+                        train, "export_hf_checkpoint", side_effect=[None, RuntimeError("interrupt")]
+                    ),
                     self.assertRaisesRegex(RuntimeError, "interrupt"),
                 ):
                     train.train(args)
                 train.train(args)
                 actual = torch.load(args.salida / "resume.pt", weights_only=True)
                 # Optimizer group metadata includes strings and None, outside assert_close's domain.
-                self.assertEqual(
-                    actual["optimizer"]["adam"].pop("param_groups"),
-                    expected["optimizer"]["adam"].pop("param_groups"),
-                )
+                if preset == "mome_ultra_v2":
+                    self.assertEqual(actual["optimizer"]["swa_count"], 2)
+                    self.assertEqual(actual["optimizer"].pop("recipe"), expected["optimizer"].pop("recipe"))
+                    self.assertTrue(actual["optimizer"]["mix"]["state"])
+                    self.assertIn("research/fast_moe.py", actual["recipe"]["code"])
+                    self.assertIn("research/optim_variants.py", actual["recipe"]["code"])
+                    live = actual["model"]
+                    exported = AutoModelForCausalLM.from_pretrained(
+                        args.salida / "ck_100", trust_remote_code=True
+                    ).state_dict()
+                    for name, avg in actual["optimizer"]["swa"].items():
+                        self.assertTrue(torch.equal(exported[name], avg), name)
+                    self.assertTrue(any(not torch.equal(live[n], exported[n]) for n in live))
+                for group in ("adam", "mix"):
+                    if group in actual["optimizer"]:
+                        self.assertEqual(
+                            actual["optimizer"][group].pop("param_groups"),
+                            expected["optimizer"][group].pop("param_groups"),
+                        )
                 for key in ("model", "optimizer", "rng"):
                     torch.testing.assert_close(actual[key], expected[key], rtol=0, atol=0)
                 args.semilla += 1
@@ -296,6 +439,18 @@ class TestMoME(unittest.TestCase):
                 load_rows(None, n)
 
     def test_production_flops(self):
+        # Total parameters, active parameters and measured math FLOPs per row.
+        expected = {
+            "baseline_ref": (97_638_912, 97_638_912, 695_697_408_000),
+            "baseline_mome": (173_803_104, 98_314_848, 699_692_544_000),
+            "baseline_mome_adamw_uniform": (173_803_104, 98_314_848, 699_692_544_000),
+            "mome_super": (361_741_803, 84_927_339, 632_389_440_000),
+            "mome_super_noptr": (361_659_242, 84_844_778, 631_510_080_000),
+            "mome_super_dense_ablation": (84_030_759, 84_030_759, 627_075_840_000),
+            "mome_ultra": (713_910_859, 79_859_275, 590_033_664_000),
+            "mome_ultra_nomome": (335_590_459, 79_017_019, 585_043_200_000),
+            "mome_ultra_v2": (736_457_058, 80_388_578, 592_598_016_000),
+        }
         for preset in PRESETS:
             with self.subTest(preset=preset):
                 m = MoMEGolfoForCausalLM(MoMEGolfoConfig(preset))
@@ -306,6 +461,21 @@ class TestMoME(unittest.TestCase):
                 self.assertEqual(actual["steps"], 3906 if m.config.modern else 3636)
                 report = actual.get("requested_comparison", actual)
                 print(preset, json.dumps(report), flush=True)
+                self.assertEqual(
+                    (p["total"], p["active_per_token"], report["breakdown"]["row_flops_math"]),
+                    expected[preset],
+                )
+                if preset == "mome_ultra_v2":
+                    self.assertEqual(m.primes, (98299, 98317))
+                    self.assertEqual(report["flops_reported"], 282_274_843_739_853_888)
+                    for batch, total in ((128, 282_278_667_942_011_160), (64, 295_757_628_166_390_320)):
+                        args.optimizer = "normuon"
+                        args.batch = batch
+                        steps = 500_000 // batch
+                        audited = train.budget(m, train.make_optimizer(m, args, steps), args)
+                        self.assertEqual(audited["steps"], steps)
+                        self.assertTrue(audited["within_minigolfo_cap"])
+                        self.assertEqual(audited["flops_reported"], total)
                 self.assertTrue(m.training)
                 self.assertTrue(all(v.grad is None for v in m.parameters()))
                 self.assertEqual(

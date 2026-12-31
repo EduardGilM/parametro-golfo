@@ -8,7 +8,7 @@ import torch
 
 
 def is_memory(name):
-    return name == "bigram_memory" or name.endswith(".mome.memory")
+    return name in ("bigram_memory", "second_memory", "trigram_memory") or name.endswith(".mome.memory")
 
 
 def lr_factor(step, steps, schedule):
@@ -52,11 +52,17 @@ class MoMEOptimizer:
         ns_iters=5,
         adam_lr=None,
         ema_decay=0.0,
+        emb_lr=None,
+        emb_beta2=0.95,
+        muon_wd=0.1,
     ):
         cfg = model.config
         if not 0 <= ema_decay < 1 or ns_iters < 1 or muon_lr <= 0:
             raise ValueError("Invalid EMA or Muon settings")
         self.muon_lr, self.ns_iters = muon_lr, ns_iters
+        if muon_wd < 0:
+            raise ValueError("Invalid Muon decay")
+        self.muon_wd = muon_wd
         self.ema_decay = ema_decay
         self.ema = {}
         self.params = dict(model.named_parameters())
@@ -72,7 +78,9 @@ class MoMEOptimizer:
         for name, p in self.params.items():
             if ema_decay and not is_memory(name):
                 self.ema[name] = p.detach().clone()
-            if is_memory(name) and not uniform:
+            if p is model.emb.weight and (emb_lr is not None or emb_beta2 != 0.95):
+                buckets["embedding"].append(p)
+            elif is_memory(name) and not uniform:
                 buckets["memory"].append(p)
             elif cfg.modern and name.endswith(
                 (
@@ -116,7 +124,11 @@ class MoMEOptimizer:
                 options = {"lr": mome_lr, "betas": mome_betas, "eps": mome_eps, "weight_decay": mome_wd}
             else:
                 lr = adam_lr if adam_lr is not None else (0.002 if cfg.modern else 6e-4)
-                options = {"lr": lr, "betas": (0.9, 0.95), "weight_decay": 0.1 if key == "decay" else 0.0}
+                if key == "embedding":
+                    lr = lr if emb_lr is None else emb_lr
+                    options = {"lr": lr, "betas": (0.9, emb_beta2), "weight_decay": 0.1}
+                else:
+                    options = {"lr": lr, "betas": (0.9, 0.95), "weight_decay": 0.1 if key == "decay" else 0.0}
             adam_groups.append(dict(name=key, params=params, peak=options["lr"], **options))
         self.adam = torch.optim.AdamW(adam_groups, fused=model.emb.weight.is_cuda)
 
@@ -153,7 +165,7 @@ class MoMEOptimizer:
             params = self.groups[shape]
             # Apply weight decay only where the gradient update also shrinks |w|.
             w = torch.stack(params)
-            delta.addcmul_(w, (w * delta > 0).to(w.dtype), value=0.1)
+            delta.addcmul_(w, (w * delta > 0).to(w.dtype), value=self.muon_wd)
             torch._foreach_add_(params, list(delta.unbind()), alpha=-lr * scale)
         for shape, tensors in updates_3d.items():
             e_cnt, out_d, in_d = shape
@@ -162,7 +174,7 @@ class MoMEOptimizer:
             scale = math.sqrt(max(1, out_d / in_d))
             params = self.groups_3d[shape]
             w = torch.stack(params)
-            delta.addcmul_(w, (w * delta > 0).to(w.dtype), value=0.1)
+            delta.addcmul_(w, (w * delta > 0).to(w.dtype), value=self.muon_wd)
             torch._foreach_add_(params, list(delta.unbind()), alpha=-lr * scale)
         for m in self.moe_modules:
             m.update_router_bias()
