@@ -11,7 +11,24 @@ import sys
 import time
 from pathlib import Path
 
-from recipe import CUTS, HERE, OUTPUT, ROOT, TOKENIZER_SHA, WINDOW, sha256, verify
+from recipe import (
+    BASE,
+    CORE_FILE,
+    CUTS,
+    HERE,
+    OUTPUT,
+    PHRASE_FILE,
+    PHRASE_REVISION,
+    PHRASE_SHA,
+    PHRASES,
+    REVISION,
+    ROOT,
+    SPLITS,
+    TOKENIZER_SHA,
+    WINDOW,
+    sha256,
+    verify,
+)
 
 EXAM = ROOT / "evals/bpb_heldout"
 MANIFEST_SHA = "cf394a23c34a9208946d5ddb951392390805021fc378e54538f35bc8cb8d99d4"
@@ -26,6 +43,11 @@ def verify_checkpoint(checkpoint: Path) -> dict:
     tokenizer = json.loads((checkpoint / "tokenizer_config.json").read_text())
     if not (
         cfg["ns5_cut"] in CUTS
+        and cfg["ns5_source"] == f"{BASE}@{REVISION}"
+        and cfg["br_source"] == f"{PHRASES}@{PHRASE_REVISION}"
+        and cfg["br_rows"] == SPLITS[cfg["ns5_cut"]][-1]
+        and 0 < cfg["br_pivot"] < cfg["br_records"]
+        and cfg["br_sha256"] == PHRASE_SHA[cfg["ns5_cut"]]
         and cfg["model_type"] == "megafusion_ns5"
         and cfg["max_position_embeddings"] == WINDOW
         and cfg["vocab_size"] == 16_384
@@ -41,6 +63,20 @@ def verify_checkpoint(checkpoint: Path) -> dict:
         and "auto_map" not in tokenizer
     ):
         raise ValueError(f"Unexpected checkpoint metadata: {checkpoint}")
+    from safetensors import safe_open
+
+    manifest = json.loads((checkpoint / "model.safetensors.index.json").read_text())
+    mapping = {}
+    for shard in (CORE_FILE, PHRASE_FILE):
+        with safe_open(checkpoint / shard, framework="np") as src:
+            names = src.keys()
+            for name in names:
+                if name in mapping or name.startswith("br_") != (shard == PHRASE_FILE):
+                    raise ValueError(f"Unexpected tensor in {shard}: {name}")
+                mapping[name] = shard
+    if mapping != manifest["weight_map"] or (checkpoint / "model.safetensors").exists():
+        raise ValueError("Inconsistent safetensors index")
+    verify(checkpoint / PHRASE_FILE, cfg["br_sha256"])
     return cfg
 
 
@@ -99,7 +135,9 @@ def evaluate(checkpoint: Path, out: Path, device: str) -> dict:
     )
     score = read_score(dest)
     score.update(cut=cfg["ns5_cut"], elapsed_seconds=time.monotonic() - start)
-    score["weights_sha256"] = sha256(checkpoint / "model.safetensors")
+    score["weights_sha256"] = sha256(checkpoint / CORE_FILE)
+    score["phrase_sha256"] = cfg["br_sha256"]
+    score["config_sha256"] = sha256(checkpoint / "config.json")
     score["code_sha256"] = sha256(checkpoint / "modeling_megafusion.py")
     (dest / "score.json").write_text(json.dumps(score, indent=2) + "\n")
     print(json.dumps(score, ensure_ascii=False), flush=True)

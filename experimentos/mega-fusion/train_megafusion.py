@@ -28,11 +28,16 @@ from recipe import (
     BASE,
     BATCH,
     CACHE,
+    CORE_FILE,
     CUTS,
     EPOCHS,
     HERE,
     LR,
     OUTPUT,
+    PHRASE_FILE,
+    PHRASE_REVISION,
+    PHRASE_SHA,
+    PHRASES,
     REVISION,
     SEED,
     SPLITS,
@@ -41,6 +46,7 @@ from recipe import (
     TRAIN_REVISION,
     WEIGHT_DECAY,
     WEIGHTS_SHA,
+    phrase_file,
     read_calibration,
     sha256,
     source_files,
@@ -95,9 +101,25 @@ def interpolate_final(model, state: dict, previous: Path) -> int:
 def load_frozen(cache: Path, cut: str, device: str) -> MegaFusionForCausalLM:
     cfg_dict, path = source_files(cache, cut)
     cfg = model_config(cfg_dict, cut)
+    index = phrase_file(cache, cut)
+    memory = load_file(index, device="cpu")
+    if set(memory) != {"br_index", "br_edges", "br_flags", "br_bpe"}:
+        raise ValueError(f"Unexpected phrase buffers in {index}")
+    cfg.br_source = f"{PHRASES}@{PHRASE_REVISION}"
+    cfg.br_sha256 = PHRASE_SHA[cut]
+    cfg.br_records = memory["br_index"].numel()
+    cfg.br_edges = memory["br_edges"].numel()
+    cfg.br_rows = SPLITS[cut][-1]
+    # This shard stores an unsigned sorted array represented by signed int64.
+    unsigned = memory["br_index"].numpy().view("uint64")
+    cfg.br_pivot = int(unsigned.searchsorted(1 << 63))
+    if not 0 < cfg.br_pivot < cfg.br_records:
+        raise ValueError(f"Invalid phase boundary in {index}")
     with torch.device("meta"):
         model = MegaFusionForCausalLM(cfg)
+    model._phrase_source = index
     state = load_file(path, device="cpu")
+    state.update(memory)
     if cut == "ck_100":
         _, previous = source_files(cache, "ck_075")
         count = interpolate_final(model, state, previous)
@@ -132,8 +154,26 @@ def export_checkpoint(model, out: Path, tokenizer: Path = TOKENIZER):
     with tempfile.TemporaryDirectory(dir=out.parent) as tmpdir:
         tmp = Path(tmpdir) / "model"
         tmp.mkdir()
-        model.cpu()
-        save_file(model.state_dict(), tmp / "model.safetensors", metadata={"format": "pt"})
+        state = model.state_dict()
+        core = {k: v.cpu() for k, v in state.items() if not k.startswith("br_")}
+        save_file(core, tmp / CORE_FILE, metadata={"format": "pt"})
+        source = getattr(model, "_phrase_source", None)
+        if source is not None:
+            # The frozen buffers are identical to the published #265 shard.
+            # Two cuts with 500k rows can share the same bytes on disk.
+            try:
+                os.link(source, tmp / PHRASE_FILE)
+            except OSError:
+                shutil.copyfile(source, tmp / PHRASE_FILE)
+        else:
+            save_file({k: v.cpu() for k, v in state.items() if k.startswith("br_")}, tmp / PHRASE_FILE)
+        write_json(
+            tmp / "model.safetensors.index.json",
+            {
+                "metadata": {"total_size": sum(x.numel() * x.element_size() for x in state.values())},
+                "weight_map": {k: CORE_FILE if k in core else PHRASE_FILE for k in sorted(state)},
+            },
+        )
         model.config.to_json_file(tmp / "config.json", use_diff=False)
         shutil.copyfile(tokenizer, tmp / "tokenizer.json")
         write_json(
@@ -146,7 +186,13 @@ def export_checkpoint(model, out: Path, tokenizer: Path = TOKENIZER):
                 "clean_up_tokenization_spaces": False,
             },
         )
-        for fn in ("modeling_megafusion.py", "NOTICE", "NOTICE-ns5", "NOTICE-moe128-memoria"):
+        for fn in (
+            "modeling_megafusion.py",
+            "NOTICE",
+            "NOTICE-ns5",
+            "NOTICE-moe128-memoria",
+            "NOTICE-baciyelmo-v2",
+        ):
             shutil.copyfile(HERE / fn, tmp / fn)
         shutil.copyfile(HERE.parents[1] / "LICENSE", tmp / "LICENSE")
         tmp.rename(out)
@@ -315,6 +361,8 @@ def run(cut: str, cache: Path, out: Path, device: str, saved: Path | None, check
             "revision": REVISION,
             "train_revision": TRAIN_REVISION,
             "source_sha256": WEIGHTS_SHA[cut],
+            "phrase_revision": PHRASE_REVISION,
+            "phrase_sha256": PHRASE_SHA[cut],
             "confidence_sha256": sha256(path),
             "average": model.config.final_weight_average,
             "split": SPLITS[cut],

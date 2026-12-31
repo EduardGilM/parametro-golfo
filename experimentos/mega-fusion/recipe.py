@@ -16,6 +16,17 @@ ROOT = HERE.parents[1]
 CUTS = ("ck_010", "ck_025", "ck_050", "ck_075", "ck_100")
 BASE = "neorichi/minigolfo-moe128g-ns5-memoria-s101"
 REVISION = "d4a569d746a5d0ca694b0e073b584227821d7e72"
+PHRASES = "fj-blanco/baciyelmo-v2"
+PHRASE_REVISION = "65001e7060dc4255c281f3dfadb1f6f6592c1c2c"
+CORE_FILE = "model-00001-of-00002.safetensors"
+PHRASE_FILE = "model-00002-of-00002.safetensors"
+PHRASE_SHA = {
+    "ck_010": "e8f9f6dae0f96125cbae89cca51d85d7240ba92ddca0dca56e68c603b0f4bc01",
+    "ck_025": "673fe20124ac1c94b3273e04184b8157d4ae33486485509cd9c07823b752f516",
+    "ck_050": "5a94e824fda14be3ce68a5d071f8730dcecc0dfba3a8ad511bc05ec385683e51",
+    "ck_075": "a0fe077e47421213ab1e3f898c9ae06fe29b4ffdf98fd419a73b2258b9372fa9",
+    "ck_100": "a0fe077e47421213ab1e3f898c9ae06fe29b4ffdf98fd419a73b2258b9372fa9",
+}
 TRAIN = "rubenfb23/parametro-golfo-train"
 TRAIN_REVISION = "afaac338583a34e7437504a26f2bfb12f7424285"
 TRAIN_FILE = "train-00000-of-00004.parquet"
@@ -104,6 +115,15 @@ def source_files(cache: Path, cut: str) -> tuple[dict, Path]:
         raise ValueError(f"Unexpected calibration range for {cut}")
     path = fetch(f"{url}/model.safetensors", root / "model.safetensors", WEIGHTS_SHA[cut])
     return config, path
+
+
+def phrase_file(cache: Path, cut: str) -> Path:
+    """Fetch only the four integer buffers of #265. The two last prefixes are identical."""
+    source = "ck_075" if cut == "ck_100" else cut
+    if SPLITS[source][-1] != SPLITS[cut][-1] or PHRASE_SHA[source] != PHRASE_SHA[cut]:
+        raise ValueError(f"Different phrase prefix for {cut}")
+    url = f"https://huggingface.co/{PHRASES}/resolve/{PHRASE_REVISION}/{source}/{PHRASE_FILE}"
+    return fetch(url, cache / "baciyelmo_v2" / f"{source}.safetensors", PHRASE_SHA[cut])
 
 
 def training_file(cache: Path) -> Path:

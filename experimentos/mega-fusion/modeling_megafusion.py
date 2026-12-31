@@ -4,6 +4,7 @@ The frozen W7 network and its state-aware count gate use the weights of #255.
 The new residual gate reads token memories, compresses past retrieval evidence
 with DPCNet and routes two latent subspaces. Only this gate is fitted. The
 window-local posterior has no state shared across requests or documents.
+Fixed lexical and phrase evidence comes from Baciyelmo v2 (#264, #265).
 Adapted from #193, #211, #246, #248, #251, #253 and #255. See NOTICE.
 """
 
@@ -973,6 +974,145 @@ def prefix_weights(ids, net_seen, q_seen, base, retained, log_factor, *, eos=1, 
     return (weights * alpha).sum(-1).float(), (weights.unsqueeze(-1) * beta).sum(-2).float()
 
 
+_PHRASE_LENGTHS = (4, 5, 7, 11, 19)
+_PHRASE_SHIFTS = (24, 21, 18, 16, 14)
+
+
+def phrase_keys(ids):
+    """Top 50 bits of the unsigned Baciyelmo v2 key, held in signed int64."""
+    at = torch.arange(ids.size(1), device=ids.device)
+    age = at - torch.where(ids <= 1, at, -1).cummax(1).values
+    h = torch.zeros_like(ids)
+    keys = torch.zeros_like(ids)
+    high = 64
+    # Hash backwards from the current token. Never inspect positions to its right.
+    for size in range(1, min(ids.size(1), _PHRASE_LENGTHS[-1]) + 1):
+        x = F.pad(ids[:, : ids.size(1) - size + 1], (size - 1, 0))
+        h = h * 1_000_003 + x + 1
+        if size in _PHRASE_LENGTHS:
+            low = _PHRASE_SHIFTS[_PHRASE_LENGTHS.index(size)]
+            field = _ng_shr(_ng_mix64(h), 64 - (high - low)) << low
+            keys |= torch.where(age >= size, field, 0)
+            high = low
+    return keys, age
+
+
+def _intervals(starts, counts):
+    """Enumerate indices in disjoint output rows, including zero-length rows."""
+    counts = counts.reshape(-1)
+    rows = torch.arange(counts.numel(), device=counts.device).repeat_interleave(counts)
+    index = (starts.reshape(-1) + counts - counts.cumsum(0))[rows]
+    return rows, index + torch.arange(rows.numel(), device=rows.device)
+
+
+def phrase_matches(ids, table, pivot):
+    """Search the longest suffix and coalesce repeated continuations before scatter."""
+    keys, age = phrase_keys(ids)
+    masks = ids.new_tensor([(1 << shift) - 1 for shift in _PHRASE_SHIFTS])
+    lo, hi = keys[..., None] & ~masks, keys[..., None] | masks
+
+    def locate(values, right):
+        # Unsigned sorted data has two signed sorted runs, both searched in
+        # place. No per-query copy or sign flip of the four-gigabyte index.
+        first = torch.searchsorted(table[:pivot], values, right=right)
+        last = torch.searchsorted(table[pivot:], values, right=right)
+        return torch.where(values < 0, last + pivot, first)
+
+    starts = locate(lo, False)
+    sizes = locate(hi, True) - starts
+    hit = (sizes > 0) & (age[..., None] >= ids.new_tensor(_PHRASE_LENGTHS))
+    depth = (hit.long() * ids.new_tensor([1, 2, 3, 4, 5])).amax(-1)
+    col = (depth - 1).clamp_min(0).unsqueeze(-1)
+    counts = sizes.gather(-1, col).squeeze(-1)
+    # Skip ambiguous contexts entirely. Truncating a sorted list biases it.
+    counts = torch.where((depth > 0) & (counts <= 128), counts, 0)
+    depth = torch.where(counts > 0, depth, 0)
+    rows, ix = _intervals(starts.gather(-1, col).squeeze(-1), counts)
+    pairs = (rows << 14) | (table[ix] & _NG_LOW)
+    pairs, freq = torch.unique(pairs, return_counts=True)
+    return depth, counts, pairs >> 14, pairs & _NG_LOW, freq
+
+
+def lexical_probs(probs, ids, edges, flags, bpe):
+    """Apply the BPE mask and the frozen continuation dictionary of #264."""
+    vocab = probs.size(-1)
+    apostrophe, letters, more = flags.bool()
+    safe = (ids > 1) & ~apostrophe[ids]
+    allowed = torch.zeros_like(safe)
+    allowed[:, 2:] = safe[:, :-2] & safe[:, 1:-1] & (ids[:, 2:] > 1)
+    # Unpack only the rows for the current window, MSB first.
+    bits = bpe.new_tensor([128, 64, 32, 16, 8, 4, 2, 1])
+    blocked = (bpe[ids].unsqueeze(-1) & bits).flatten(2)[..., :vocab].bool()
+    q = torch.where(blocked & allowed.unsqueeze(-1), probs / 256, probs)
+
+    cur = torch.where(letters[ids], ids, 0)
+    key = cur
+    for _ in range(3):
+        prev = F.pad(key[:, :-1], (1, 0))
+        key = torch.where(more[ids], (prev << 14) + cur, cur)
+    # As in the original dictionary, disable continuations after three pieces.
+    key = torch.where(key < (1 << 42), key, 0).flatten()
+    start = torch.searchsorted(edges, key << 14)
+    end = torch.searchsorted(edges, (key + 1) << 14)
+    row, index = _intervals(start, end - start)
+    tokens = edges[index] & _NG_LOW
+    stops = torch.zeros_like(key, dtype=torch.bool)
+    stops[row[tokens == 0]] = True
+    seen = stops[:, None] & ~more[None, :]
+    continuing = tokens > 0
+    seen[row[continuing], tokens[continuing]] = True
+    q = torch.where(seen.view_as(q), 1.65 * q, q)
+    return q / q.sum(-1, keepdim=True)
+
+
+def quote_weights(ids, depth, counts, observed, hits):
+    """Probability of following a phrase, marginalized over two causal hypotheses.
+
+    Both vectors of outcomes contain T-1 entries. A single small host transfer
+    avoids one CUDA synchronization per step of the scalar FP64 filter.
+    """
+    if observed.shape != ids[:, 1:].shape or hits.shape != observed.shape:
+        raise ValueError("Expected exactly the visible transitions")
+    start = (0.0, 0.005, 0.014, 0.055, 0.17, 0.34)
+    events = torch.stack((ids, depth, counts, F.pad(observed.double(), (0, 1)), F.pad(hits, (0, 1))), -1)
+    result = []
+    for sequence in events.detach().tolist():
+        state = log_odds = 0.0
+        row = []
+        for t, (token, level, n, prob, count) in enumerate(sequence):
+            if token <= 1:
+                state = log_odds = 0.0
+            onset = start[int(level)] / max(n, 1) ** 0.25
+            rate = onset + 0.94 * (1 - onset) * state if n else 0.0
+            z = math.exp(-abs(log_odds))
+            posterior = (1.0 if log_odds >= 0 else z) / (1.0 + z)
+            row.append(rate * posterior)
+            # Only AFTER emitting the rate at t may we observe x[t+1].
+            if t + 1 < len(sequence) and sequence[t + 1][0] > 1:
+                mass = rate * count / max(n, 1)
+                proposal = max(mass + (1 - rate) * prob, 1e-100)
+                state = mass / proposal
+                log_odds += math.log(proposal / max(prob, 1e-100))
+        result.append(row)
+    return observed.new_tensor(result, dtype=torch.float64)
+
+
+def phrase_probs(probs, ids, table, pivot, edges, flags, bpe):
+    q = lexical_probs(probs, ids, edges, flags, bpe)
+    depth, counts, rows, tokens, freq = phrase_matches(ids, table, pivot)
+    observed = q[:, :-1].gather(-1, ids[:, 1:, None]).squeeze(-1)
+    seen = F.pad(ids[:, 1:], (0, 1)).reshape(-1)[rows] == tokens
+    hits = torch.zeros_like(ids).flatten()
+    hits[rows[seen]] = freq[seen]
+    rate = quote_weights(ids, depth, counts, observed, hits.view_as(ids)[:, :-1])
+    out = q * (1 - rate).to(q.dtype).unsqueeze(-1)
+    flat = out.view(-1, q.size(-1))
+    # Unique (position, token) pairs make the update independent of atomic ordering.
+    add = rate.flatten()[rows] * freq / counts.flatten()[rows]
+    flat[rows, tokens] = flat[rows, tokens] + add.to(flat.dtype)
+    return out
+
+
 class MegaFusionForCausalLM(PreTrainedModel):
     config_class = MegaFusionConfig
     _supports_sdpa = True
@@ -1100,6 +1240,10 @@ class MegaFusionForCausalLM(PreTrainedModel):
         self.ng_g1 = nn.Linear(18, 64)
         self.ng_g2 = nn.Linear(64, 6)
         self.ng_gh = nn.Linear(d + self.n_branches, 6, bias=False)
+        self.register_buffer("br_index", torch.zeros(getattr(c, "br_records", 0), dtype=torch.long))
+        self.register_buffer("br_edges", torch.zeros(getattr(c, "br_edges", 0), dtype=torch.long))
+        self.register_buffer("br_bpe", torch.zeros(c.vocab_size, (c.vocab_size + 7) // 8, dtype=torch.uint8))
+        self.register_buffer("br_flags", torch.zeros(3, c.vocab_size, dtype=torch.uint8))
         self.reset_position_buffers()
         self.reset_parameters()
         self.requires_grad_(False)
@@ -1737,7 +1881,7 @@ class MegaFusionForCausalLM(PreTrainedModel):
             val = pa[idx].float() * (count_scale[..., i] / total).flatten()[rows]
             # Each key is unique within one order. Apply orders in a fixed sequence.
             flat[rows, tok] = flat[rows, tok] + val
-        return out.clamp_min(1e-30).log()
+        return out
 
     def forward_with_state(self, input_ids: torch.Tensor):
         """Deterministic FP32 eval forward returning (logprobs, x_final, mix_probs)."""
@@ -1776,7 +1920,17 @@ class MegaFusionForCausalLM(PreTrainedModel):
 
     def _predict(self, input_ids: torch.Tensor) -> torch.Tensor:
         logp, hidden, mix = self.forward_with_state(input_ids)
-        logp = self._ngram_mix(input_ids, logp, hidden, mix)
+        probs = self._ngram_mix(input_ids, logp, hidden, mix)
+        probs = phrase_probs(
+            probs,
+            input_ids,
+            self.br_index,
+            getattr(self.config, "br_pivot", 0),
+            self.br_edges,
+            self.br_flags,
+            self.br_bpe,
+        )
+        logp = probs.clamp_min(1e-30).log()
         return logp - logp.logsumexp(dim=-1, keepdim=True)
 
     def forward(self, input_ids: torch.Tensor, labels: torch.Tensor | None = None, **_):

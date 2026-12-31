@@ -14,6 +14,8 @@ NEURAL_PARAMETERS = 714_224_790
 GATE_PARAMETERS = 4_744
 CONFIDENCE_PARAMETERS = 664_653
 ACTIVE_BASE = 65_169_054
+# br_index, br_edges, br_bpe, br_flags. Read only at inference.
+PHRASE_BUFFERS = 495_375_439 + 6_422_737 + 16_384 * (2_048 + 3)
 # One MoME read uses three 8-vectors. The dual banks use four of eight
 # pairs of 8x16 and 16x8 matrices. Count all other weights as active.
 ACTIVE_HEAD = CONFIDENCE_PARAMETERS - (16_384 * 5 - 3) * 8 - 4 * (8 * 16 + 16 * 8)
@@ -64,10 +66,12 @@ def ledger() -> dict:
         "active_params": ACTIVE_BASE + ACTIVE_HEAD,
         "trainable_params": CONFIDENCE_PARAMETERS,
         "count_buffers_final": 600_084_378,
+        "phrase_buffers_final": PHRASE_BUFFERS,
         "other_persistent_buffers": 599_131,
         "safetensors_elements_final": NEURAL_PARAMETERS
         + GATE_PARAMETERS
         + CONFIDENCE_PARAMETERS
+        + PHRASE_BUFFERS
         + 600_084_378
         + 599_131,
         "inherited_rows": 767_042,

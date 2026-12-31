@@ -31,6 +31,7 @@ from recipe import (
     ROOT,
     TOKENIZER,
     TOKENIZER_SHA,
+    phrase_file,
     source_files,
     training_file,
     verify,
@@ -49,6 +50,7 @@ FILES = (
     "NOTICE",
     "NOTICE-ns5",
     "NOTICE-moe128-memoria",
+    "NOTICE-baciyelmo-v2",
 )
 # Keep the platform's CUDA-enabled torch, numpy, scipy, sklearn and pyarrow.
 # The separate target below takes precedence over Kaggle's transformers 5.x.
@@ -206,6 +208,9 @@ def setup() -> dict:
     )
     subprocess.run([sys.executable, "-c", checked], env=env, check=True)
     subprocess.run([sys.executable, str(HERE / "test_megafusion.py")], env=env, check=True)
+    for gpu in range(2):
+        probe = f"from test_megafusion import check_device; print(check_device('cuda:{gpu}'))"
+        subprocess.run([sys.executable, "-c", probe], env=env, check=True)
     return env
 
 
@@ -341,8 +346,11 @@ def execute():
         # ck_100 and ck_075 share this source. Fetch once before launching the workers.
         training_file(cache)
         source_files(cache, "ck_075")
+        phrase_file(cache, "ck_075")
         print(f"Free temporary GiB {shutil.disk_usage(ROOT).free / 2**30:.1f}", flush=True)
-        with tempfile.TemporaryDirectory(dir=output.parent, prefix="hf-") as work:
+        # Keep temporary checkpoints next to the read-only phrase indices. This
+        # allows both workers to hardlink the 4 GB final index without copying.
+        with tempfile.TemporaryDirectory(dir=ROOT, prefix="hf-") as work:
             report = run_cuts(env, output, cache, Path(work))
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         report["setup_error"] = traceback.format_exc()

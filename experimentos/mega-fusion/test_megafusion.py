@@ -35,13 +35,19 @@ from modeling_megafusion import (
     _eval_experts,
     apply_spline_kan7,
     corrected_mass,
+    lexical_probs,
+    phrase_keys,
+    phrase_matches,
     prefix_weights,
+    quote_weights,
 )
 from ngram_memory import _count_pairs, _load_table_buffers, build_ngram_tables
 from train_megafusion import (
     apply_saved_head,
     calibration_row,
     check_causality,
+    confidence_loss,
+    configure_runtime,
     export_checkpoint,
     extract_rows,
     fit_head,
@@ -116,6 +122,24 @@ def _perturb_zero_init_params(net: MegaFusionForCausalLM, seed: int = 777):
                 p.add_(torch.randn(p.shape, generator=g, dtype=p.dtype) * 0.1)
 
 
+def reference_key(prefix):
+    """Scalar, unsigned #264 fingerprint, computed afresh from a list."""
+    mask = (1 << 64) - 1
+    result, end = 0, 64
+    for size, shift in ((4, 24), (5, 21), (7, 18), (11, 16), (19, 14)):
+        if len(prefix) < size or min(prefix[-size:]) <= 1:
+            break
+        h = 0
+        for token in reversed(prefix[-size:]):
+            h = (h * 1_000_003 + token + 1) & mask
+        h = ((h ^ (h >> 30)) * 0xBF58476D1CE4E5B9) & mask
+        h = ((h ^ (h >> 27)) * 0x94D049BB133111EB) & mask
+        h ^= h >> 31
+        result |= (h >> (64 - end + shift)) << shift
+        end = shift
+    return result
+
+
 def toy_model(p: Path):
     torch.manual_seed(101)
     row = [1] + [10, 4, 2, 15, 3, 5, 6, 8, 9] * 3 + [1] + [10, 4, 2, 15, 3, 5, 6, 8, 9] * 4
@@ -125,13 +149,45 @@ def toy_model(p: Path):
     rows[2, 19] = 12
     build_ngram_tables(rows, 4, p / "tables")
     buffers, sizes = _load_table_buffers(p / "tables", [3, 4, 5, 6, 7])
-    cfg = model_config(_tiny_cfg(ngram_sizes=sizes).to_dict(), "ck_010")
+    phrases = sorted(
+        reference_key(row[:i]) | row[i] for i in range(len(row)) if reference_key(row[:i]) and row[i] > 1
+    )
+    cfg = model_config(
+        _tiny_cfg(
+            ngram_sizes=sizes,
+            br_records=len(phrases),
+            br_pivot=sum(k < (1 << 63) for k in phrases),
+            br_edges=2,
+        ).to_dict(),
+        "ck_010",
+    )
     model = MegaFusionForCausalLM(cfg)
+    model.br_index = torch.from_numpy(np.asarray(phrases, dtype=np.uint64).view(np.int64))
+    model.br_edges = torch.tensor([2 << 14, (10 << 14) + 4])
+    model.br_flags[1, [2, 4, 10]] = 1
+    model.br_flags[2, 4] = 1
+    model.br_bpe[5, 0] = 2
     _populate_synthetic_morph(model)
     _perturb_zero_init_params(model)
     for k, v in buffers.items():
         setattr(model, k, v)
     return model.eval(), torch.tensor(rows.astype("int64"))
+
+
+def check_device(device: str) -> dict:
+    """Run the actual packed router, phrase lookup and backward before transferring weights."""
+    configure_runtime()
+    with tempfile.TemporaryDirectory() as work:
+        net, rows = toy_model(Path(work))
+        net = net.to(device)
+        checks = check_causality(net, rows)
+        data = calibration_row(net, rows[:1].to(device))
+        loss, _ = confidence_loss(net.confidence, data)
+        loss.backward()
+        grad = torch.nn.utils.clip_grad_norm_(net.confidence.parameters(), 0.5, error_if_nonfinite=True)
+        if not (torch.isfinite(loss) and grad > 0):
+            raise RuntimeError(f"Invalid correction gradient on {device}")
+        return {"device": device, "checks": checks, "gradient_norm": float(grad)}
 
 
 class TestModel(unittest.TestCase):
@@ -143,6 +199,9 @@ class TestModel(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.temp.cleanup()
+
+    def test_device_preflight(self):
+        self.assertGreater(check_device("cpu")["gradient_norm"], 0)
 
     @torch.no_grad()
     def test_causal_with_real_memory_hits_and_eos_reset(self):
@@ -190,13 +249,17 @@ class TestModel(unittest.TestCase):
         dense = torch.stack(dense, -1)
         torch.testing.assert_close(dense.sum(-1), retained)
         expected = alpha[..., None] * logp.exp() + torch.einsum("bto,btov->btv", beta, dense)
-        torch.testing.assert_close(self.net(ids).logits.exp(), expected, rtol=2e-5, atol=1e-7)
+        actual = self.net._ngram_mix(ids, logp, hidden, mix)
+        torch.testing.assert_close(actual, expected, rtol=2e-5, atol=1e-7)
 
     @torch.no_grad()
     def test_huggingface_round_trip(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "ck_010"
             export_checkpoint(self.net, path)
+            mapping = json.loads((path / "model.safetensors.index.json").read_text())["weight_map"]
+            self.assertEqual(mapping["br_index"], recipe.PHRASE_FILE)
+            self.assertEqual(mapping["ng_g1.weight"], recipe.CORE_FILE)
             reloaded = AutoModelForCausalLM.from_pretrained(
                 path, trust_remote_code=True, local_files_only=True, dtype=torch.float32
             ).eval()
@@ -264,6 +327,68 @@ class TestModel(unittest.TestCase):
         for cut in recipe.CUTS:
             cfg = model_config({}, cut)
             self.assertEqual(cfg.final_weight_average is not None, cut == "ck_100")
+
+
+class TestPhrases(unittest.TestCase):
+    def test_signed_search_against_independent_prefixes(self):
+        x = [1] + list(range(2, 43)) + [1, 4, 5, 6, 8, 9]
+        want = [reference_key(x[: i + 1]) for i in range(len(x))]
+        ids = torch.tensor([x])
+        keys, age = phrase_keys(ids)
+        self.assertEqual(keys.numpy().view("uint64")[0].tolist(), want)
+        self.assertEqual(age[0, -6:].tolist(), [0, 1, 2, 3, 4, 5])
+        entries = sorted(key | token for key in want if key for token in (2, 7, 7))
+        pivot = sum(k < (1 << 63) for k in entries)
+        self.assertTrue(0 < pivot < len(entries))
+        table = torch.from_numpy(np.asarray(entries, dtype=np.uint64).view("int64"))
+        depth, n, rows, cols, freq = phrase_matches(ids, table, pivot)
+        self.assertEqual(depth[0].tolist(), [sum(a >= k for k in (4, 5, 7, 11, 19)) for a in age[0].tolist()])
+        self.assertEqual(n[0].tolist(), [3 if k else 0 for k in want])
+        found = {(r, c): f for r, c, f in zip(rows.tolist(), cols.tolist(), freq.tolist(), strict=True)}
+        self.assertEqual(found, {(i, c): f for i, key in enumerate(want) if key for c, f in [(2, 1), (7, 2)]})
+        crowded = torch.full((129,), table[0].item(), dtype=torch.long)
+        self.assertEqual(int(phrase_matches(ids, crowded, 129)[1].sum()), 0)
+
+    def test_dictionary_word_boundaries_and_bpe(self):
+        ids = torch.tensor([[1, 2, 3, 4, 5, 1, 4]])
+        probs = torch.full((1, ids.size(1), 16), 1.0 / 16)
+        bpe = torch.zeros(16, 2, dtype=torch.uint8)
+        bpe[4, 1] = 64  # candidate 9, MSB first
+        flags = torch.zeros(3, 16, dtype=torch.uint8)
+        flags[1, 2:6], flags[2, 5] = 1, 1
+        edges = torch.tensor([(4 << 14) + 5, ((4 << 14) + 5) << 14])
+        actual = lexical_probs(probs, ids, edges, flags, bpe)
+        expected = probs.clone()
+        expected[0, 3, 9] /= 256
+        expected[0, [3, 6], 5] *= 1.65
+        expected[0, 4] *= 1.65
+        expected[0, 4, 5] /= 1.65
+        torch.testing.assert_close(actual, expected / expected.sum(-1, keepdim=True))
+
+    def test_quote_filter_chain_rule_and_reset(self):
+        ids = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8]])
+        depth = torch.tensor([[0, 0, 0, 0, 1, 2, 2, 3] * 2])
+        counts = torch.where(depth > 0, 1, 0)
+        observed = torch.full((1, 15), 0.02, dtype=torch.double)
+        hits = torch.tensor([[0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 0]])
+        rates = quote_weights(ids, depth, counts, observed, hits)
+        torch.testing.assert_close(rates[:, :8], rates[:, 8:], rtol=0, atol=0)
+        self.assertAlmostEqual(rates[0, 4].item(), 0.0025)
+        self.assertGreater(rates[0, 6].item(), rates[0, 5].item())
+        # Compare probability of a whole segment to the exact 50/50 prior
+        # over the two full sequence likelihoods, before seeing each token.
+        posterior = 0.0
+        p_filter = p_mixture = 1.0
+        for i, start in enumerate([0.005, 0.014, 0.014], 4):
+            w = start + 0.94 * (1 - start) * posterior
+            follow = float(hits[0, i])
+            step = w * follow + (1 - w) * 0.02
+            posterior = w * follow / step
+            p_filter *= step
+            p_mixture *= 0.02 + rates[0, i].item() * (follow - 0.02)
+        self.assertAlmostEqual(p_mixture, 0.5 * (0.02**3 + p_filter), places=14)
+        with self.assertRaises(ValueError):
+            quote_weights(ids, depth, counts, observed[:, :-1], hits)
 
 
 class TestRouting(unittest.TestCase):
@@ -466,6 +591,8 @@ class TestInputs(unittest.TestCase):
         self.assertLess(info["flops_ceiling"], CAP)
         self.assertEqual(info["new_feature_rows"], 2050)
         self.assertEqual(info["cached_row_passes"], 8200)
+        self.assertEqual(info["phrase_buffers_final"], 535_401_760)
+        self.assertEqual(info["safetensors_elements_final"], 1_850_979_456)
         self.assertEqual(sum(c["interpolation"] for c in info["cuts"].values()), 3 * NEURAL_PARAMETERS)
         with (
             patch.dict(recipe.SPLITS, {"ck_010": (62000, 76230, 76481, 76480)}),

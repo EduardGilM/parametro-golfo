@@ -1,6 +1,6 @@
 # Mega-Fusion NS5
 
-Una única arquitectura para Minigolfo. Conserva el tronco de [moe128g-ns5-memoria de Neorichi](https://github.com/cervanteslabs/parametro-golfo/pull/255) y entrena una compuerta causal sobre las memorias de n-gramas. La pregunta es cuándo y con qué orden conviene usar un conteo. La decisión depende del contexto, de la memoria disponible y de lo bien que esa memoria ha predicho las piezas ya leídas.
+Una única arquitectura para Minigolfo. Conserva el tronco de [moe128g-ns5-memoria de Neorichi](https://github.com/cervanteslabs/parametro-golfo/pull/255) y la memoria de frases de [Baciyelmo v2 de fj-blanco](https://github.com/cervanteslabs/parametro-golfo/pull/265). Entrena una compuerta causal que estima cuándo y con qué orden conviene usar un conteo. La decisión depende del contexto, de la memoria disponible y de lo bien que esa memoria ha predicho las piezas ya leídas. La [revisión de arquitecturas](DECISION.md) explica qué se conserva de cada trabajo.
 
 ## Arquitectura
 
@@ -8,7 +8,7 @@ Una única arquitectura para Minigolfo. Conserva el tronco de [moe128g-ns5-memor
 - **Conteos.** Las tablas de órdenes 3 a 7 y la compuerta original de 4.744 parámetros proceden de [#246](https://github.com/cervanteslabs/parametro-golfo/pull/246) a través de #255. El denominador incluye los sucesores observados una sola vez. Su masa vuelve al modelo neuronal.
 - **MoME.** Para el token presente, un lector selecciona dos de cuatro vectores de ocho componentes y suma un vector compartido. La tabla tiene 16.384 filas. Se leen 24 valores por token. Es una adaptación de [#227](https://github.com/cervanteslabs/parametro-golfo/pull/227) a la compuerta.
 - **DPCNet.** Dos cabezas DeltaProduct de rango dos y un bloque AxisWrite resumen la secuencia de aciertos y errores. La convolución y el estado recurrente se reinician en cada `<eos>`. Se adaptan [#88](https://github.com/cervanteslabs/parametro-golfo/pull/88) y [#100](https://github.com/cervanteslabs/parametro-golfo/pull/100).
-- **Stable LatentMoE++.** Dos subespacios intercalados de rango ocho, cada uno con cuatro expertos y dos activos, usan doble RMSNorm, ganancia radial acotada y activaciones KAN. Esta adaptación de [#236](https://github.com/cervanteslabs/parametro-golfo/pull/236) actúa sobre los 32 canales de la compuerta. Se conserva el reparto uniforme del tronco. Tapered cambiaría las dimensiones de los expertos y MoRE cambiaría qué pesos comparten.
+- **Stable LatentMoE++.** Dos subespacios intercalados de rango ocho, cada uno con cuatro expertos y dos activos, usan doble RMSNorm, ganancia radial acotada y activaciones KAN. Esta adaptación de [#236](https://github.com/cervanteslabs/parametro-golfo/pull/236) actúa sobre los 32 canales de la compuerta. Se conserva el reparto uniforme del tronco. Tapered cambiaría el número de expertos por capa y MoRE cambiaría qué pesos comparten.
 - **Predicción.** La compuerta recibe 41 valores por posición. Usa entropía, confianza, posición, presencia y frecuencia de los conteos, mezcla del tronco y evidencia del token que acaba de entrar. Produce cinco factores entre ¼ y 4, inicialmente iguales a 1. No tiene acceso a la etiqueta siguiente.
 
 ### Combinación causal y cierre
@@ -19,9 +19,19 @@ En la posición `t` se usa el token ya visible `x[t]` para puntuar la predicció
 
 En `ck_100` se combinan los parámetros neuronales con pesos 0,80 para `ck_100` y 0,20 para `ck_075`. Los 714.224.790 parámetros se identifican por nombre. Los buffers, las tablas y la compuerta de conteos provienen del corte final. La nueva compuerta se ajusta después. Cada corte anterior utiliza exclusivamente su propio estado.
 
+### Memoria de frases
+
+Se conservan los cuatro tensores enteros de [Baciyelmo v2, revisión fijada](https://huggingface.co/fj-blanco/baciyelmo-v2/tree/65001e7060dc4255c281f3dfadb1f6f6592c1c2c) y se adapta su [algoritmo de inferencia](https://github.com/cervanteslabs/parametro-golfo/pull/264). El primer archivo de pesos de cada corte de #265 coincide por SHA-256 con el de #255. El segundo contiene solo el índice, el diccionario y las reglas léxicas.
+
+1. Se penalizan por 1/256 pares incompatibles con las fusiones BPE en contextos seguros. Las continuaciones y los finales de palabra observados reciben un factor de 1,65. Se normaliza la distribución.
+2. Se busca la coincidencia más larga entre sufijos de 4, 5, 7, 11 y 19 tokens. Se admite una sola aparición. Si hay más de 128 se omite la consulta. Las firmas de 50 bits admiten colisiones. La búsqueda divide el índice sin signo en dos tramos ordenados con signo y agrupa las continuaciones repetidas antes de sumar su masa.
+3. Un filtro causal estima si el texto sigue la misma frase. Su probabilidad inicial depende de la longitud y la frecuencia de la coincidencia. El filtro conserva el 94 % del estado anterior y usa solo transiciones ya observadas. Una mezcla bayesiana con probabilidades iniciales iguales combina la distribución léxica y la filtrada. El estado se reinicia al cambiar de ventana o documento.
+
+El índice contiene el prefijo completo de cada corte. La extracción y el ajuste de la nueva compuerta usan solo el tronco y los conteos de #255. El índice de frases interviene después, en la inferencia. Las dos últimas instantáneas comparten el mismo índice de 500.000 filas.
+
 ## Datos y coste
 
-Se leen únicamente los pesos `safetensors` y la configuración JSON de la [revisión fijada](https://huggingface.co/neorichi/minigolfo-moe128g-ns5-memoria-s101/tree/d4a569d746a5d0ca694b0e073b584227821d7e72). El cargador local valida sus SHA-256, los del tokenizador y el primer fichero del [corpus oficial](https://huggingface.co/datasets/rubenfb23/parametro-golfo-train/tree/afaac338583a34e7437504a26f2bfb12f7424285). Los límites siguientes son intervalos de filas con el extremo derecho excluido.
+Se descargan los pesos `safetensors` y la configuración JSON de la [revisión fijada de NS5](https://huggingface.co/neorichi/minigolfo-moe128g-ns5-memoria-s101/tree/d4a569d746a5d0ca694b0e073b584227821d7e72), junto con el segundo archivo de cada corte de #265. El cargador local valida sus SHA-256, los del tokenizador y el primer fichero del [corpus oficial](https://huggingface.co/datasets/rubenfb23/parametro-golfo-train/tree/afaac338583a34e7437504a26f2bfb12f7424285). Los límites siguientes son intervalos de filas con el extremo derecho excluido.
 
 | Corte | Filas para conteos | Filas de calibración | Filas distintas vistas |
 |---|---:|---:|---:|
@@ -43,11 +53,11 @@ Se heredan 767.042 filas de #255 y se vuelven a leer 2.050 para extraer caracter
 
 Es una estimación conservadora de entrenamiento frente al límite de 300.000.000.000.000.000 FLOPs. La extracción reserva atención densa, el relleno máximo de 63 posiciones por experto y margen para el resto del cálculo. El ajuste incluye propagación hacia atrás y AdamW. El script de auditoría comprueba los cinco cortes y los importes antes del ajuste.
 
-El modelo tiene 714.894.187 parámetros neuronales, de los que 664.653 corresponden a la nueva compuerta. Se estiman 65.177.347 activos por token con la convención de #255. Al contar también los 600.084.378 elementos de los conteos y 599.131 elementos de otros buffers persistentes, `ck_100/model.safetensors` tiene 1.315.577.696 elementos.
+El modelo tiene 714.894.187 parámetros neuronales, de los que 664.653 corresponden a la nueva compuerta. Se estiman 65.177.347 activos por token con la convención de #255. Los dos archivos de `ck_100` suman 1.850.979.456 elementos. Incluyen 600.084.378 elementos de los conteos, 535.401.760 de la memoria de frases y 599.131 de otros buffers persistentes. El índice final añade 4,05 GB de almacenamiento y consultas en inferencia. Su construcción y verificación se hacen con enteros en CPU.
 
 ## Reproducción desde la raíz del repositorio
 
-Los comandos siguientes usan Python 3.12 o 3.13 y un entorno con PyTorch. Los pesos públicos completos ocupan unos 25 GB y las cinco exportaciones requieren un espacio similar.
+Los comandos siguientes usan Python 3.12 o 3.13 y un entorno con PyTorch. Los pesos públicos completos y los cuatro índices distintos ocupan unos 35 GB. Las cinco exportaciones requieren 25 GB adicionales si se admiten enlaces duros en el mismo sistema de archivos. En otro caso se copian también los índices.
 
 ```bash
 python -m pip install 'lm_eval[hf]==0.4.13' 'transformers==4.57.6' 'datasets==4.4.2' torch
@@ -79,10 +89,11 @@ python experimentos/mega-fusion/train_megafusion.py --cut ck_100 \
   --restore resultados/mega-fusion/fit/ck_100
 ```
 
-La auditoría opcional de tablas reconstruye los cinco órdenes con enteros a partir del primer fichero. Compara los 25 tensores con los pesos de ese corte. Para el último corte requiere varios GB de RAM y espacio temporal.
+Las dos auditorías opcionales reconstruyen las tablas con enteros a partir del primer fichero. La primera compara los 25 tensores de n-gramas de un corte. La segunda verifica los cuatro tensores de frases de los cinco cortes, los límites y las huellas de los prefijos. Requieren varios GB de RAM y espacio temporal.
 
 ```bash
 python experimentos/mega-fusion/ngram_memory.py --cut ck_100
+python experimentos/mega-fusion/audit_phrases.py --report resultados/mega-fusion/frases_verificadas.json
 ```
 
 ## Una sesión de Kaggle con dos T4
@@ -97,4 +108,4 @@ kaggle kernels push -p resultados/mega-fusion/kaggle --accelerator NvidiaTeslaT4
 
 Se verifica que Kaggle asigne exactamente dos T4. Cada GPU procesa un corte de la misma arquitectura. El trabajo devuelve los ajustes, las métricas, las muestras y los registros. Los pesos completos son temporales y se pueden reconstruir con `--restore`. Hay que comprobar `complete` en `run.json` y validar los cinco resultados después de descargarlos. Una ejecución privada no reserva una posición en la clasificación.
 
-Las atribuciones se conservan en [NOTICE](NOTICE), [NOTICE-ns5](NOTICE-ns5) y [NOTICE-moe128-memoria](NOTICE-moe128-memoria).
+Las atribuciones se conservan en [NOTICE](NOTICE), [NOTICE-ns5](NOTICE-ns5), [NOTICE-moe128-memoria](NOTICE-moe128-memoria) y [NOTICE-baciyelmo-v2](NOTICE-baciyelmo-v2).

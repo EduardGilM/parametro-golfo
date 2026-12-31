@@ -14,10 +14,14 @@ from evaluate import EXAM, read_score, verify_checkpoint
 from flops_audit_megafusion import ledger
 from recipe import (
     BATCH,
+    CORE_FILE,
     CUTS,
     EPOCHS,
     HERE,
     OUTPUT,
+    PHRASE_FILE,
+    PHRASE_REVISION,
+    PHRASE_SHA,
     REVISION,
     ROOT,
     SEED,
@@ -65,6 +69,8 @@ def audit_fit(out: Path, cut: str) -> dict:
         "train_revision": TRAIN_REVISION,
         "split": list(SPLITS[cut]),
         "source_sha256": WEIGHTS_SHA[cut],
+        "phrase_revision": PHRASE_REVISION,
+        "phrase_sha256": PHRASE_SHA[cut],
         "ledger": ledger(),
         "epochs": EPOCHS,
         "batch": BATCH,
@@ -104,6 +110,7 @@ def verify_run(out: Path, check_weights: bool, reference: Path | None = None) ->
         if (
             saved["cut"] != cut
             or saved["code_sha256"] != local_code
+            or saved["phrase_sha256"] != PHRASE_SHA[cut]
             or any(saved[k] != v for k, v in data.items())
         ):
             raise ValueError(f"{cut}: unverified score or model code")
@@ -111,15 +118,20 @@ def verify_run(out: Path, check_weights: bool, reference: Path | None = None) ->
             cfg = verify_checkpoint(out / cut)
             if cfg["ns5_cut"] != cut:
                 raise ValueError("Wrong checkpoint directory")
-            weights = verify(out / cut / "model.safetensors", saved["weights_sha256"])
-            with safe_open(str(weights), framework="pt", device="cpu") as src:
-                names = src.keys()
-                elements = sum(math.prod(src.get_slice(k).get_shape()) for k in names)
+            verify(out / cut / "config.json", saved["config_sha256"])
+            verify(out / cut / CORE_FILE, saved["weights_sha256"])
+            elements = 0
+            for shard in (CORE_FILE, PHRASE_FILE):
+                with safe_open(out / cut / shard, framework="pt", device="cpu") as src:
+                    names = src.keys()
+                    elements += sum(math.prod(src.get_slice(k).get_shape()) for k in names)
             if cut == "ck_100" and elements != budget["safetensors_elements_final"]:
                 raise ValueError(f"Final safetensors element count mismatch: {elements}")
             data["safetensors_elements"] = elements
         data.update(
             weights_sha256=saved["weights_sha256"],
+            phrase_sha256=saved["phrase_sha256"],
+            config_sha256=saved["config_sha256"],
             confidence_sha256=fit["confidence_sha256"],
             numerical_checks=fit["checks"],
             device=fit["device"],
@@ -137,6 +149,7 @@ def verify_run(out: Path, check_weights: bool, reference: Path | None = None) ->
     return {
         "model": "Mega-Fusion NS5",
         "base_revision": REVISION,
+        "phrase_revision": PHRASE_REVISION,
         "code_sha256": local_code,
         "seed": SEED,
         "ledger": budget,
