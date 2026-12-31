@@ -1,0 +1,51 @@
+Mega-Fusion (experimentos/mega-fusion)
+Copyright 2026 EduardGilM / Parámetro Minigolfo contributors
+Licensed under the Apache License, Version 2.0.
+
+This experiment builds upon and attributes the following upstream works from
+https://github.com/cervanteslabs/parametro-golfo (Apache-2.0) and open research:
+
+1. Wave 7 / alberti-v4 trunk (PR #193, Iznardo):
+   18L GQA 6/2, Soft-XSA, GatedAttn, ValueRes v0, U-Net skips, Canon-A/C k=8,
+   ReadoutSkip/backout, lex_v6 + PLE-48, 3 Engrams, 2-depth ROSA,
+   CausalDeltaReadoutV2, 11-branch CopyAbstain, 3-phase Domain Annealing, Safe AdEMAMix.
+
+2. Fine-Grained MoE-128 & NS-5 Expert Orthogonalization (PR #211/#212, PR #251, Neorichi):
+   Native 3D grouped_mm MoE 128x160 top-6 with 5-iteration Newton-Schulz polish
+   (4 Muon + 1 polish `(1.875, -1.25, 0.375)`) on 3D expert tensors.
+
+3. Full Two-Sided SOAP 2D Trunk Optimizer (PR #248/#249, maurovidal23):
+   Batched two-sided SOAP with Q/K/V split, QR eigenbasis updates, and Cautious WD
+   (Vyas et al., ICLR 2025).
+
+4. Stage-2 Exact N-Gram Count Memory (PR #246, pablosanchezcontento-afk):
+   Exact 3..7-gram count lookup tables built strictly over already-seen training rows
+   with a 4,744-parameter state-aware mixture gate.
+
+5. MoME-Ultra v2 (PR #227/#228, EduardGilM; arXiv:2609.15126):
+   Routed Value & Key (`MoME-KV`) memories with shared slot (`1_2_M`) and CRT
+   double-prime Bigram-MoME collision-free tables.
+
+6. Stable LatentMoE++ (PR #236, EduardGilM; arXiv:2601.18089, arXiv:2603.15031):
+   Dual latent subspaces (`S=2`) with alternating block/interleaved permutation,
+   Double RMSNorm + Bounded Radial Gain, Global Exact Language-Weighted Quantile
+   Balancing, anti-ghost sigmoid masking, and D1 Latent-Key AttnRes over U-Net skips.
+
+7. KAN v4 / Cross-SplineKAN & Spline-KAN7 (PR #89/#90, PR #140/#141, EduardGilM):
+   7-knot C1 B-spline activations, EOS-isolated Cross-SplineKAN, `kan_read` readout
+   spline, and `delta3` suffix-count spline.
+
+8. Tapered MoE (PR #233/#234, EduardGilM; arXiv:2606.23670):
+   Iso-FLOP / iso-param / iso-NS5 per-layer expert count schedules and §4 depth
+   novelty probe (`novelty_probe.py`).
+
+9. DPCNet v3 / DPC-KAN-Pícaro (PR #88, PR #100/#101, EduardGilM):
+   Chunked WY rank-2 DeltaProduct + AxisWrite hybrid recurrence, upgraded with strict
+   `<eos>` intra-document isolation.
+
+10. MorphEmbed + MoS-Morph & Iberia-MoE (PR #125, PR #206, Francisco Andreo):
+    Subword morphological embeddings, Mixture-of-Softmax morphological head, and
+    per-row assignment-level repetition masking.
+
+11. Memory Mosaics (PR #237; Hu et al., arXiv:2405.06394):
+    Shifted last KV head `K_{s-1}` with strict `<eos>` boundary reset.
