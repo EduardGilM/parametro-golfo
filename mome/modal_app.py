@@ -25,6 +25,7 @@ image = (
         "transformers==4.57.6",
         "lm_eval[hf]==0.4.13",
         "datasets==4.4.2",
+        "huggingface_hub",
         "pyarrow",
         "safetensors",
         "accelerate",
@@ -36,9 +37,15 @@ image = (
 )
 
 
-def python(*args, capture=False):
+def python(*args, capture=False, env=None):
+    import os
+
+    run_env = os.environ.copy()
+    run_env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    if env:
+        run_env.update(env)
     return subprocess.run(
-        [sys.executable, *map(str, args)], cwd=CODE, check=True, text=True, capture_output=capture
+        [sys.executable, *map(str, args)], cwd=CODE, check=True, text=True, capture_output=capture, env=run_env
     )
 
 
@@ -236,6 +243,41 @@ def run_full_suite(
         extra_args,
         eval_batch,
     )
+
+
+@app.function(image=image, volumes={"/vol": volume}, cpu=4, memory=16384, timeout=3600)
+def _upload_hf_remote(run_name, repo_id, hf_token):
+    from huggingface_hub import HfApi
+
+    volume.reload()
+    out = VOL / "runs" / run_name
+    api = HfApi(token=hf_token)
+    api.create_repo(repo_id=repo_id, repo_type="model", exist_ok=True, private=False)
+    commit_info = api.upload_folder(
+        folder_path=str(out),
+        repo_id=repo_id,
+        repo_type="model",
+        allow_patterns=[
+            "ck_*/*",
+            "eval/**/results_*.json",
+            "resumen.json",
+            "flops_audit.json",
+            "eval_summary.json",
+            "log.jsonl",
+        ],
+        ignore_patterns=["resume*.pt"],
+        commit_message=f"Upload Minigolfo 5 checkpoints and eval artifacts for {run_name}",
+    )
+    print("HF upload complete:", commit_info.oid, commit_info.commit_url, flush=True)
+    return {"repo_id": repo_id, "oid": commit_info.oid, "commit_url": commit_info.commit_url}
+
+
+@app.local_entrypoint()
+def upload_hf(run_name: str, repo_id: str):
+    validate_name(run_name)
+    token_path = Path.home() / ".cache/huggingface/token"
+    hf_token = token_path.read_text().strip()
+    return _upload_hf_remote.remote(run_name, repo_id, hf_token)
 
 
 @app.local_entrypoint()

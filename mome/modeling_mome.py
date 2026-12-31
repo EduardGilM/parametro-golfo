@@ -576,6 +576,11 @@ class _TargetLogProb(torch.autograd.Function):
         return result, None
 
 
+@torch.compiler.disable
+def _target_log_prob(logits, targets):
+    return _TargetLogProb.apply(logits, targets)
+
+
 def _attention(scores, mask):
     # A finite sentinel gives uniform rows when the entire branch is absent.
     # Their gate is exactly zero, including in the backward pass.
@@ -658,7 +663,7 @@ class AdaptiveMultiBranchHead(nn.Module):
             lm = lm_logits.float().log_softmax(-1)
             prob = torch.zeros_like(lm).scatter_add_(-1, ids[:, None, :].expand_as(mass), mass)
         else:
-            lm = _TargetLogProb.apply(lm_logits, targets)
+            lm = _target_log_prob(lm_logits, targets)
             prob = (mass * ids[:, None, :].eq(targets[:, :, None])).sum(-1, keepdim=True)
         log_copy = prob.clamp_min(torch.finfo(prob.dtype).tiny).log().masked_fill(prob == 0, -torch.inf)
         return torch.logaddexp(lm + log_gate[..., :1], log_copy)

@@ -112,6 +112,9 @@ class MoMEOptimizer:
                     "head_mix.",
                     "suf_len_proj.",
                     "dist_slope",
+                    "spline.",
+                    "rosa.",
+                    "order_scores.",
                 )
             ):
                 buckets["no_decay"].append(p)
