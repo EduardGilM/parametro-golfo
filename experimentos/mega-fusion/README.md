@@ -1,99 +1,100 @@
-# Mega-Fusion (`experimentos/mega-fusion`)
+# Mega-Fusion NS5
 
-Arquitectura unificada y modular para competir por el **#1 estricto (≤500.000 filas, ≤3,0×10¹⁷ FLOPs)** en Parámetro Minigolfo, construida desde cero sobre el tronco SOTA actual (`alberti-v4` PR #193 + `moe128g` PR #211/#251 + Full SOAP 2D PR #248 + Memoria exacta de n-gramas PR #246) integrando con rigor empírico:
+Una única arquitectura para Minigolfo. Conserva el tronco de [moe128g-ns5-memoria de Neorichi](https://github.com/cervanteslabs/parametro-golfo/pull/255) y entrena una compuerta causal sobre las memorias de n-gramas. La pregunta es cuándo y con qué orden conviene usar un conteo. La decisión depende del contexto, de la memoria disponible y de lo bien que esa memoria ha predicho las piezas ya leídas.
 
-- **MoME-Ultra v2 (PR #227):** memorias enrutadas `1_2_12` + `Bigram-MoME CRT 1_2_8` + `MoME-KV`, sustituyendo los `value_emb_tables` estáticos (4,19M activos en `6ND`) para liberar **~3,8M parámetros activos (~17,7 PF)** y añadir ~198M parámetros de memoria dispersa con dropout acoplado por época y `wd_mome=0.02`.
-- **Stable LatentMoE++ (PR #236):** dos niveles integrados:
-  - Universales en todos los presets Mega-Fusion: máscara anti-ghost (`σ(z) ≥ 1e-6`), `router_no_slow_mom=True` estricto y **D1 Latent-Key AttnRes** sobre los U-Net skips.
-  - Modo completo `moe_mode="latent_pp"` (`megafusion_v1_latentpp`): **subespacios duales `S=2`** (`r=176`, rango de escritura `352 = 68,75%` de `d=512`), 256 expertos `top-12` (`m=192`), **Double RMSNorm + Bounded Radial Gain** y **Global Exact Language-Weighted Quantile Balancing** (`λ=0.5`).
-- **KAN v4 (PR #140 / #89):** `Spline-KAN7` en FFNs compartida y enrutada + **Cross-SplineKAN** aislada por `<eos>` únicamente en la FFN compartida (nunca en filas ordenadas de `grouped_mm`) + `kan_read` inicializado a cero solo para la cabeza generadora + spline `delta3` sobre conteos de sufijos.
-- **Memory Mosaics (PR #237):** desplazamiento `K_{s-1}` con reset exacto por `<eos>` en la última cabeza KV en capas medias `(3, 6, 9, 12, 15)` (`+5` parámetros, `0` FLOPs de matmul).
-- **Tapered MoE (PR #233):** ablación **exactamente iso-FLOP / iso-parámetros / iso-NS5** sobre el reparto de expertos por capa (`[96]*6+[128]*6+[160]*6` inverso vs `[128]*18` uniforme vs `[160]*6+[128]*6+[96]*6` directo) + sonda diagnóstica de novedad por profundidad (`novelty_probe.py`, TLM §4).
-- **DPCNet Lite (PR #88/#100):** mixer híbrido **DeltaProduct-R2 WY por bloques (`C=16`) + AxisWrite Hillis-Steele (`C=32`)**, 100% aislado por `<eos>` (`0.0` fuga entre documentos), compilable y detrás de `--preset megafusion_v1_dpc` / `megafusion_v1_all` (desactivado en el flagship por coste activo).
-- **Morfología & Iberia-MoE (PR #125/#206):** `MorphEmbed + MoS-Morph` NFKC/casefold nativo (MoRE descartado tras perder `+8,05 mBPB` en el piloto `B120-tied-nomask` por compartir pesos entre expertos) + `--rep-assign-mask-p` opcional solo en filas repetidas (`>500k`).
-- **Etapa 2 Memoria exacta de n-gramas (PR #246):** soporte nativo (`ngram_cmax=7`) en `modeling_megafusion.py` y constructor/ajustador completo en `ngram_memory.py` (`0,35 PF` ya reservados en la auditoría de todos los presets).
+## Arquitectura
 
-## Tabla auditada de presets (`11.953` pasos, `B=64`, `micro=32`, `T=1000`, `SOAP 2D + NS-5 + reserva Etapa 2 = 0,35 PF`)
+- **Tronco congelado.** W7 Alberti v4 con 18 capas de ancho 512, GQA 6/2, 128 expertos por capa y seis activos. Conserva los pesos NS-5, los bloques Spline-KAN7, MorphEmbed, MoS-Morph, la memoria léxica y la copia del contexto.
+- **Conteos.** Las tablas de órdenes 3 a 7 y la compuerta original de 4.744 parámetros proceden de [#246](https://github.com/cervanteslabs/parametro-golfo/pull/246) a través de #255. El denominador incluye los sucesores observados una sola vez. Su masa vuelve al modelo neuronal.
+- **MoME.** Para el token presente, un lector selecciona dos de cuatro vectores de ocho componentes y suma un vector compartido. La tabla tiene 16.384 filas. Se leen 24 valores por token. Es una adaptación de [#227](https://github.com/cervanteslabs/parametro-golfo/pull/227) a la compuerta.
+- **DPCNet.** Dos cabezas DeltaProduct de rango dos y un bloque AxisWrite resumen la secuencia de aciertos y errores. La convolución y el estado recurrente se reinician en cada `<eos>`. Se adaptan [#88](https://github.com/cervanteslabs/parametro-golfo/pull/88) y [#100](https://github.com/cervanteslabs/parametro-golfo/pull/100).
+- **Stable LatentMoE++.** Dos subespacios intercalados de rango ocho, cada uno con cuatro expertos y dos activos, usan doble RMSNorm, ganancia radial acotada y activaciones KAN. Esta adaptación de [#236](https://github.com/cervanteslabs/parametro-golfo/pull/236) actúa sobre los 32 canales de la compuerta. Se conserva el reparto uniforme del tronco. Tapered cambiaría las dimensiones de los expertos y MoRE cambiaría qué pesos comparten.
+- **Predicción.** La compuerta recibe 41 valores por posición. Usa entropía, confianza, posición, presencia y frecuencia de los conteos, mezcla del tronco y evidencia del token que acaba de entrar. Produce cinco factores entre ¼ y 4, inicialmente iguales a 1. No tiene acceso a la etiqueta siguiente.
 
-| Preset | Params totales | Params activos | `6ND` (PF) | Extendido causal (PF) | Total + Etapa 2 (PF) | Margen | Uso recomendado |
-|---|---:|---:|---:|---:|---:|---:|---|
-| `sota_control` | 714,22M | 65,16M | 299,10 | 288,39 | **299,45** | +0,18% | Control exacto PR #211 + #248 SOAP 2D + #251 NS-5 + #246 |
-| `megafusion_v1_ve_lite` | 714,30M | 65,24M | 299,47 | 288,93 | **299,82** | +0,06% | **Candidato #1 conservador** (VE estático + Mosaic + KAN v4 + AttnRes-16 + anti-ghost) |
-| `megafusion_v1` | 908,77M | 61,55M | 282,49 | 291,15 | **291,50** | +2,83% | **Flagship #1 principal** (MoME `1_2_12` + CRT `1_2_8` + MoME-KV + KAN v4 + Mosaic + AttnRes-64) |
-| `megafusion_v1_latentpp` | 846,85M | 62,59M | 287,29 | 298,48 | **298,83** | +0,39% | **Gemelo Dual-Subspace LatentMoE++** (`S=2, r=176`, rango 352, 256e top-12, Radial Gain, QB) |
-| `megafusion_v1_taper_inv` | 908,77M | 61,55M | 282,49 | 291,15 | **291,50** | +2,83% | Ablación iso-FLOP Taper inverso `[96]*6+[128]*6+[160]*6` |
-| `megafusion_v1_taper_dir` | 908,77M | 61,55M | 282,49 | 291,15 | **291,50** | +2,83% | Control espejo Taper directo `[160]*6+[128]*6+[96]*6` |
-| `megafusion_v1_dpc` | 896,62M | 63,03M | 289,30 | 296,31 | **296,66** | +1,11% | Ablación híbrida `DPCNetLite` WY (capas 4, 13) |
-| `megafusion_v1_all` | 806,10M | 62,45M | 286,65 | 292,41 | **292,76** | +2,41% | Unificación completa (LatentMoE++ `r=160` + Taper inv + MoME + KAN v4 + Mosaic + DPC 4,13) |
+### Combinación causal y cierre
 
-> **Nota sobre presupuesto extra en `megafusion_v1`:** al sobrar `8,50 PF` (+2,83%) a `11.953` pasos, el entrenador admite `--auto-fill-budget` para rellenar automáticamente hasta `299,6 PF` (~`12.290` pasos) o mantener `11.953` pasos exactos para comparar 1:1 en tokens con `sota_control`. Todos los presets mantienen buffers persistentes en `<0,085%` (debajo del umbral `0,1%` de `verificar.py`).
+Se adaptan el posterior y la interpolación de [Baciyelmo](https://github.com/cervanteslabs/parametro-golfo/pull/253). Una sola pasada neuronal alimenta seis escalas fijas de confianza en la memoria (0, 1, 2, 4, 8, 16) y la corrección aprendida. La escala 1 conserva probabilidad inicial 0,50. Cada una de las otras cinco escalas fijas recibe 0,08 y la corrección aprendida recibe 0,10. Se normaliza cada distribución antes de actualizar la probabilidad posterior.
 
-## Plan recomendado de ejecución en GPU
+En la posición `t` se usa el token ya visible `x[t]` para puntuar la predicción de `t-1`. La evidencia se acumula en FP64 dentro de la ventana y se reinicia en `<eos>`. No se guarda estado entre llamadas, documentos o filas de un lote. En evaluación cada fila se procesa por separado y se rellena internamente hasta 1.000 posiciones para fijar las formas de los productos matriciales. El resultado solo contiene las posiciones solicitadas.
 
-1. **Pilotos rápidos (~150k filas = ~2.343 pasos, ~10-15 min en B200/H200):**
-   - `sota_control` vs `megafusion_v1_ve_lite` vs `megafusion_v1` vs `megafusion_v1_latentpp`
-   - Ejecutar `novelty_probe.py` sobre `ck_100` del piloto para decidir empíricamente si `taper_inv`, `uniform` o `taper_dir` merece ir al run completo (y opcionalmente probar `megafusion_v1_dpc`).
-2. **Runs completos de 3×10¹⁷ FLOPs (5 cortes `ck_010..ck_100` + Etapa 2 n-gramas + `lm_eval` oficial):**
-   - Lanzar los 2 mejores candidatos (recomendado: **`megafusion_v1`** + **`megafusion_v1_ve_lite`** o **`megafusion_v1_latentpp`**).
+En `ck_100` se combinan los parámetros neuronales con pesos 0,80 para `ck_100` y 0,20 para `ck_075`. Los 714.224.790 parámetros se identifican por nombre. Los buffers, las tablas y la compuerta de conteos provienen del corte final. La nueva compuerta se ajusta después. Cada corte anterior utiliza exclusivamente su propio estado.
 
-## Comandos listos para ejecutar
+## Datos y coste
 
-### Verificación local (CPU, ~14s)
+Se leen únicamente los pesos `safetensors` y la configuración JSON de la [revisión fijada](https://huggingface.co/neorichi/minigolfo-moe128g-ns5-memoria-s101/tree/d4a569d746a5d0ca694b0e073b584227821d7e72). El cargador local valida sus SHA-256, los del tokenizador y el primer fichero del [corpus oficial](https://huggingface.co/datasets/rubenfb23/parametro-golfo-train/tree/afaac338583a34e7437504a26f2bfb12f7424285). Los límites siguientes son intervalos de filas con el extremo derecho excluido.
+
+| Corte | Filas para conteos | Filas de calibración | Filas distintas vistas |
+|---|---:|---:|---:|
+| 10 % | [0, 62.400) | [76.230, 76.480) | 76.480 |
+| 25 % | [0, 187.200) | [190.932, 191.232) | 191.232 |
+| 50 % | [0, 374.400) | [382.164, 382.464) | 382.464 |
+| 75 % | [0, 499.200) | [499.600, 500.000) | 500.000 |
+| 100 % | [0, 499.200) | [499.200, 500.000) | 500.000 |
+
+Se heredan 767.042 filas de #255 y se vuelven a leer 2.050 para extraer características de la red congelada. Son 500.000 filas distintas y 269.092 lecturas repetidas. La calibración hace cuatro pasadas en orden sobre las características guardadas. Si se incluyen estas 8.200 filas de trabajo, el total es de 777.292.000 posiciones. Se usa AdamW con semilla 101, lote 16, tasa inicial 0,003, descenso coseno al 10 %, decaimiento 0,02 y recorte de norma a 0,5. El examen se usa solo para evaluar.
+
+| Componente | FLOPs presupuestados |
+|---|---:|
+| #255, red y memoria originales, redondeo hacia arriba | 299.412.000.000.000.000 |
+| Extracción de características, 2.050.000 × 250.000.000 | 512.500.000.000.000 |
+| Ajuste, 8.200.000 × 2.000.000 | 16.400.000.000.000 |
+| Interpolación final | 2.142.674.370 |
+| **Total presupuestado** | **299.940.902.142.674.370** |
+
+Es una estimación conservadora de entrenamiento frente al límite de 300.000.000.000.000.000 FLOPs. La extracción reserva atención densa, el relleno máximo de 63 posiciones por experto y margen para el resto del cálculo. El ajuste incluye propagación hacia atrás y AdamW. El script de auditoría comprueba los cinco cortes y los importes antes del ajuste.
+
+El modelo tiene 714.894.187 parámetros neuronales, de los que 664.653 corresponden a la nueva compuerta. Se estiman 65.177.347 activos por token con la convención de #255. Al contar también los 600.084.378 elementos de los conteos y 599.131 elementos de otros buffers persistentes, `ck_100/model.safetensors` tiene 1.315.577.696 elementos.
+
+## Reproducción desde la raíz del repositorio
+
+Los comandos siguientes usan Python 3.12 o 3.13 y un entorno con PyTorch. Los pesos públicos completos ocupan unos 25 GB y las cinco exportaciones requieren un espacio similar.
+
 ```bash
+python -m pip install 'lm_eval[hf]==0.4.13' 'transformers==4.57.6' 'datasets==4.4.2' torch
+python tokenizer/spanislm-16k-baseline/verify.py
+python evals/bpb_heldout/tools/verify_bpb_heldout.py
+python -m unittest discover -s tests
 python experimentos/mega-fusion/test_megafusion.py
-python experimentos/mega-fusion/flops_audit_megafusion.py --preset all --device meta
+python experimentos/mega-fusion/flops_audit_megafusion.py
 ```
 
-### Entrenamiento local en GPU (B200 / H200 / H100)
+El ajuste conserva un único resultado por corte. Las características se guardan por bloques para reanudar una extracción interrumpida. El código rechaza reutilizar otra receta, un ajuste de otro corte o un directorio ya evaluado.
+
 ```bash
-# Piloto rápido 150k filas
-python experimentos/mega-fusion/train_megafusion.py \
-  --preset megafusion_v1 --max-rows 150000 --cuts 100 \
-  --out resultados/pilot150k_megafusion_v1_s101
-
-# Run completo 3e17 FLOPs (11.953 pasos, 5 cortes, SOAP 2D + NS-5)
-python experimentos/mega-fusion/train_megafusion.py \
-  --preset megafusion_v1 --max-rows 765000 --wrap-rows 500000 \
-  --batch 64 --micro 32 --opt-2d soap --expert-ns-iters 5 \
-  --cuts 10,25,50,75,100 --save-raw-ck100 \
-  --out resultados/full_megafusion_v1_s101
-
-# Etapa 2: Memoria exacta de n-gramas (PR #246) sobre ck_100
-python experimentos/mega-fusion/ngram_memory.py \
-  --ck resultados/full_megafusion_v1_s101/ck_100 \
-  --tokens-mm resultados/cache/shard_0_tokens.uint16 \
-  --table-rows 499200 --fit-start 499200 --fit-count 800 \
-  --table-dir resultados/cache/ngram_tables/R499200 \
-  --out resultados/full_megafusion_v1_s101/ck_100_ng
-
-# Sonda de novedad por profundidad (TLM §4) para validar dirección de Tapered MoE
-python experimentos/mega-fusion/novelty_probe.py \
-  --ck resultados/pilot150k_megafusion_v1_s101/ck_100 \
-  --tokens-mm resultados/cache/shard_0_tokens.uint16
-
-# Evaluación oficial held-out v1.2 (40/20/20/20 ES/CA/GL/EU)
-python -m lm_eval --model hf \
-  --model_args pretrained=resultados/full_megafusion_v1_s101/ck_100_ng,prefix_token_id=1,trust_remote_code=True,dtype=float32 \
-  --tasks spanislm_bpb_heldout --include_path evals/bpb_heldout/tasks \
-  --batch_size 16 --output_path resultados/full_megafusion_v1_s101/eval_bpb/ck_100_ng
+set -e
+for corte in ck_010 ck_025 ck_050 ck_075 ck_100
+do
+  python experimentos/mega-fusion/train_megafusion.py --cut "$corte" --device cuda
+  python experimentos/mega-fusion/evaluate.py --checkpoint "resultados/mega-fusion/$corte" --device cuda
+done
+python experimentos/mega-fusion/verify_run.py --out resultados/mega-fusion --check-weights
 ```
 
-### Ejecución en Modal (B200/H200 con Etapa 1 + Etapa 2 + `lm_eval` automático)
+`evaluate.py` ejecuta `lm_eval` en FP32, lote 1, con `prefix_token_id=1` y las tareas oficiales. Guarda los resultados y las muestras en `resultados/mega-fusion/eval/`. El agregado usa el validador del repositorio y exige los 600 documentos, los cuatro idiomas y la versión 1.2. Una ejecución con `--limit` queda excluida.
+
+Si ya se dispone de `fit.json` y `confidence.safetensors`, se pueden reconstruir los pesos sin repetir la calibración. El directorio del checkpoint debe estar libre.
+
 ```bash
-modal run experimentos/mega-fusion/modal_app.py::prepare_data
-modal run --detach experimentos/mega-fusion/modal_app.py::run_full --preset megafusion_v1
-modal run --detach experimentos/mega-fusion/modal_app.py::run_full --preset megafusion_v1_ve_lite
-modal run --detach experimentos/mega-fusion/modal_app.py::run_full --preset megafusion_v1_latentpp
+python experimentos/mega-fusion/train_megafusion.py --cut ck_100 \
+  --restore resultados/mega-fusion/fit/ck_100
 ```
 
-## Estructura de archivos
+La auditoría opcional de tablas reconstruye los cinco órdenes con enteros a partir del primer fichero. Compara los 25 tensores con los pesos de ese corte. Para el último corte requiere varios GB de RAM y espacio temporal.
 
-- `modeling_megafusion.py` — Modelo HF autocontenido (`MegaFusionConfig`, `MegaFusionForCausalLM`) y 8 presets auditados.
-- `optim_megafusion.py` — `MegaFusionOptimizer`: SOAP 2D + NorMuon 3D NS-5 + AdEMAMix seguro solo denso + MoME AdamW.
-- `flops_audit_megafusion.py` — Auditoría dual honesta (`FlopCounterMode` MATH + `6ND` + reserva Etapa 2).
-- `train_megafusion.py` — Entrenador estricto ≤500k filas con gate de FLOPs antes del paso 1 y reanudación determinista.
-- `ngram_memory.py` — Constructor de tablas exactas 3..7-gram y ajuste de compuerta de estado (PR #246).
-- `novelty_probe.py` — Diagnóstico de novedad por capa (TLM §4) para Tapered MoE.
-- `modal_app.py` — Runner completo en Modal B200/H200.
-- `test_megafusion.py` — Suite de 8 pruebas unitarias (causalidad PR #149, aislamiento `<eos>`, paridad exacta PR #248, reanudación de optimizador, recarga HF + Etapa 2, igualdad exacta `meta` vs CPU `FlopCounterMode`, equivalencia exacta WY chunked).
-- `NOTICE` — Atribuciones completas de todas las PRs y artículos integrados.
+```bash
+python experimentos/mega-fusion/ngram_memory.py --cut ck_100
+```
+
+## Una sesión de Kaggle con dos T4
+
+`kaggle_job.py` empaqueta el código local en un script privado. El conjunto de datos privado indicado debe contener `tokenizer/tokenizer.json` y los ficheros originales de `bpb_heldout/data/`. El código de las tareas se incluye desde este repositorio. No se ejecutan scripts del conjunto de datos adjunto. La CLI de Kaggle se autentica fuera del paquete.
+
+```bash
+python experimentos/mega-fusion/kaggle_job.py --pack resultados/mega-fusion/kaggle \
+  --owner "$KAGGLE_USERNAME" --dataset "$KAGGLE_USERNAME/megafusion-code-eval"
+kaggle kernels push -p resultados/mega-fusion/kaggle --accelerator NvidiaTeslaT4 --timeout 21600
+```
+
+Se verifica que Kaggle asigne exactamente dos T4. Cada GPU procesa un corte de la misma arquitectura. El trabajo devuelve los ajustes, las métricas, las muestras y los registros. Los pesos completos son temporales y se pueden reconstruir con `--restore`. Hay que comprobar `complete` en `run.json` y validar los cinco resultados después de descargarlos. Una ejecución privada no reserva una posición en la clasificación.
+
+Las atribuciones se conservan en [NOTICE](NOTICE), [NOTICE-ns5](NOTICE-ns5) y [NOTICE-moe128-memoria](NOTICE-moe128-memoria).
